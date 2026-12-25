@@ -35,8 +35,9 @@ usage:
                 [--clear-boxes]   take every box out first
                 [--loading-control NAME|none]   the boxes with this name are the loading control: --measurements then also gives each
                                       other box's signal divided by the control in its lane
-                [--box-background border|none] [--box-border PX]   what is taken off each pixel: the median of a border
-                                      PX wide around the box (3 by default), or nothing
+                [--box-background border|above-below|none] [--box-border PX]   what is taken off each pixel: the median of a border
+                                      PX wide around the box (3 by default), the average of the PX rows right above and
+                                      below it (for a smeared lane), or nothing
                 [--measurements OUT.csv|-]   write the measured boxes as CSV (- prints them): lane, sample (what the
                                       lane's labels say), area, mean, background and signal = Σ (pixel − background) toward
                                       the band, in the image file's own values.
@@ -617,7 +618,7 @@ func runEdit(_ words: [String]) throws {
     let measurePoints = measureTexts.map { numbersAndName($0, count: 2, "--measure wants a point X,Y, with a name if you like: --measure 640,412:P1") }
     let ownBoxes = boxTexts.map { numbersAndName($0, count: 4, "--box wants X0,Y0,X1,Y1, with a name if you like: --box 600,400,680,430:P1") }
     let boxBackground = boxBackgroundText.map { t -> BoxBackground in
-        guard let b = BoxBackground(rawValue: t) else { fail("--box-background wants border or none") }
+        guard let b = BoxBackground(rawValue: t == "above-below" ? "above_below" : t) else { fail("--box-background wants border, above-below or none") }
         return b
     }
     let boxBorder = boxBorderText.map { t -> Int in

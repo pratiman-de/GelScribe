@@ -69,6 +69,8 @@ final class GelDocument: ReferenceFileDocument {
     var openedFrom: URL?
     /// Where the settings that shape new gels are read (`NewScanSettings`): the user's defaults; the window's workspace passes on its own.
     var settings: UserDefaults = .standard
+    /// A new copy of the example, until its window has said so. Never saved.
+    var isNewExample = false
     /// For a new project made from a LI-COR zip: the zip's other channel, until its window has looked at it. Never saved.
     var zipChannel: SecondChannelOffer?
 

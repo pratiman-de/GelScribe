@@ -43,6 +43,7 @@ class Controller:
         w.raise_()
         w.activateWindow()
         if opened_from is not None:
+            ws.choose_tab("figure")   # the image first, then what goes on it
             ws.say_what_opened()
             ws.look_for_second_channel(opened_from)   # in the background, once the window is up
         return w
@@ -115,6 +116,13 @@ class Controller:
             self.set_last_dir(path.parent)
         except Exception as e:
             dialogs.warn(None, f"{path.name} could not be opened.\n\n{e}")
+
+    def open_example(self):
+        """File › Open Example: a new untitled copy of the finished figure that comes with the app."""
+        w = self._empty_window() or self.new_window()
+        w._example()
+        w.raise_()
+        w.activateWindow()
 
     def open_dialog(self):
         path, _ = QFileDialog.getOpenFileName(

@@ -195,6 +195,68 @@ extension GelOps {
         }
     }
 
+    /// After the user has said that tick `id` is `size`: the sizes that are still guesses on its gel move so that they agree with it. Of
+    /// the ways to give the list's sizes in order that keep every size the user set, this takes the one whose log(size) runs most evenly
+    /// down the lane, a size skipped between two bands counting against it. A guess at the bottom for which no size is left loses its size.
+    /// The gels under it that carry its ladder on are then guessed again, unless one of their sizes is the user's.
+    ///
+    /// Only guesses change, never a size the user set. Nothing changes when `size` isn't in `sizes`, or when the user's own sizes can't
+    /// all be right in this order. Returns how many ticks changed.
+    @discardableResult
+    public static func settleGuesses(_ p: inout GelProject, around id: UUID, sizes: [Double], systems: [LadderSystem]? = nil) -> Int {
+        guard let tick = p.ladder?.bands.first(where: { $0.id == id }), !tick.ignore, let size = tick.size, sizes.contains(size),
+              p.isInFigure(strip: tick.strip, y: tick.y) else { return 0 }
+        let strip = tick.strip, before = p, systems = systems ?? librarySystems(p, sizes: sizes)
+        let bands = ladderTicks(p, of: strip).filter { $0.strip == strip && $0.size != nil }.sorted { $0.y < $1.y }
+        // where in the list each size of the user's own is; one that isn't in it says nothing about the others
+        var fixed: [Int: Int] = [:]
+        for (i, b) in bands.enumerated() where !b.auto { fixed[i] = sizes.firstIndex(of: b.size!) }
+        let under = ladderTicks(p, of: strip).filter { p.position(of: $0.strip) > p.position(of: strip) }
+        let theirs = under.contains { !$0.auto && $0.size != nil }
+        let end = theirs ? under.compactMap { b in b.auto ? nil : b.size.flatMap { sizes.firstIndex(of: $0) } }.min() ?? sizes.count : sizes.count
+        guard let given = sizesAgreeing(ys: bands.map(\.y), fixed: fixed, from: firstSize(p, of: strip, sizes: sizes), to: end,
+                                        lists: sizeLists(sizes, systems)) else { return 0 }
+        for (i, b) in bands.enumerated() where b.auto {
+            guard let k = p.ladder!.bands.firstIndex(where: { $0.id == b.id }) else { continue }
+            p.ladder!.bands[k].size = i < given.count ? sizes[given[i]] : nil
+            p.ladder!.bands[k].auto = i < given.count
+        }
+        if !theirs, let next = under.min(by: { p.position(of: $0.strip) < p.position(of: $1.strip) }) {
+            reassignLadder(&p, sizes: sizes, from: next.strip, systems: systems)
+        }
+        return zip(before.ladder!.bands, p.ladder!.bands).filter { $0 != $1 }.count
+    }
+
+    /// Which size (by index) each band at `ys` gets, top to bottom, when the bands in `fixed` have the ones given there and all lie in
+    /// `from..<to`. Fewer than `ys` when the sizes run out at the bottom. Nil when no order-keeping choice agrees with `fixed`.
+    static func sizesAgreeing(ys: [Double], fixed: [Int: Int], from: Int, to: Int, lists: [[Double]]) -> [Int]? {
+        guard let last = fixed.keys.max(), last < ys.count, from < to else { return nil }
+        // the bands under the last fixed one that still have a size to take
+        let n = min(ys.count, last + 1 + max(0, to - 1 - fixed[last]!))
+        var best: (cost: Double, given: [Int])?, given: [Int] = [], tried = 0
+        let skips = n > 16 ? 1 : 3
+        func place(_ i: Int, _ left: Int) {
+            guard tried < 50_000 else { return }   // a very long list of one's own
+            if i == n {
+                tried += 1
+                // the bands may follow the sizes of another gel or buffer (`lists`), so each choice is judged by the list it fits best
+                let rough = lists.map { l in roughness(Array(ys.prefix(n)), given.map { l[$0] }) }.min() ?? .infinity
+                let cost = (rough.isFinite ? Double(n) * log(rough + 0.01) : 0) + 3 * Double(skips - left)
+                if best == nil || cost < best!.cost { best = (cost, given) }
+                return
+            }
+            let low = i == 0 ? from : given[i - 1] + 1, high = min(to - (n - i), i == 0 ? to : low + left)
+            guard low <= high else { return }
+            for k in low...high where fixed[i].map({ $0 == k }) ?? true {
+                given.append(k)
+                place(i + 1, i == 0 ? left : left - (k - low))
+                given.removeLast()
+            }
+        }
+        place(0, skips)
+        return best?.given
+    }
+
     /// The ticks that count in the ladder gel `strip` is part of: shown in the figure and not marked as no ladder band.
     private static func ladderTicks(_ p: GelProject, of strip: Int?) -> [LadderBand] {
         let group = p.ladderGroup(of: strip)

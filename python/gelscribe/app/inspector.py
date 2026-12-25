@@ -9,23 +9,79 @@ from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QDrag, QFontDatabase, QIntValidator, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout,
                                QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QPlainTextEdit,
-                               QScrollArea, QSlider, QSpinBox, QStyle, QVBoxLayout, QWidget)
+                               QScrollArea, QSizePolicy, QSlider, QSpinBox, QStyle, QToolButton, QVBoxLayout, QWidget)
 
 from ..core import labels as ql
 from ..core import ladders as lib
 from ..core.image import ImageError
 from ..core.model import TEXT_KINDS, format_size
 from . import icons, theme
-from .editors import (ElidedButton, FitDoubleSpinBox, SizeStepper, button, differs, fit_width, label, parse_band_size,
+from .editors import (ElidedButton, FitDoubleSpinBox, HelpButton, SizeStepper, button, differs, fit_width, label, parse_band_size,
                       text_width)
 from .workspace import Workspace
 
-#: id, name (shown when the pointer rests on it), icon. The first has the Lane tool's own: the tool opens this tab
-TABS = [("labels", "Lanes and labels", "lanes"), ("ladder", "Ladder", "ladder"), ("names", "Names", "names"), ("measure", "Measure", "measure"),
-        ("figure", "Figure", "sliders"), ("export", "Export", "export")]
+#: id, the name under its icon, what is in it (shown when the pointer rests on it), icon (Lanes has the Lane tool's own: the tool opens
+#: this tab). In the order a figure is made: the image first, then what goes on it.
+TABS = [("figure", "Figure", "Gels, contrast, crop, rotate, size, font", "sliders"), ("labels", "Lanes", "Lanes, lane labels, groups, title", "lanes"),
+        ("ladder", "Ladder", "Ladder sizes and ticks", "ladder"), ("names", "Names", "Names beside the bands", "names"),
+        ("measure", "Measure", "Boxes around bands, and their signal", "measure"), ("export", "Export", "PDF, TIFF, PNG, SVG", "export")]
+
 
 def section(title: str) -> QLabel:
     return label(title.upper(), "section")
+
+
+def section_help(title: str, *text: str) -> QWidget:
+    """A section's title with the longer explanation, a paragraph for each text, behind a "?" at its right."""
+    b = HelpButton(title)
+    b.text = list(text)
+    return hrow(section(title), "stretch", b)
+
+
+class FoldingSection(QWidget):
+    """A section that is seldom needed: closed at first, and as the user left it from then on."""
+    folded = Signal()   # opened or closed: how wide the tab must be can change
+
+    def __init__(self, title: str, key: str, settings, *text: str):
+        super().__init__()
+        self.key, self.settings = "openSection/" + key, settings
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(8)
+        self.head = button(title.upper(), self.toggle, "fold")
+        self.head.setAccessibleName(title)
+        self.head.setLayoutDirection(Qt.LayoutDirection.RightToLeft)   # the arrow after the title
+        self.head.setIconSize(QSize(10, 10))
+        self.help = HelpButton(title)
+        self.help.text = list(text)
+        v.addWidget(hrow(self.head, "stretch", self.help))
+        self.content = QWidget()
+        self.inside = QVBoxLayout(self.content)
+        self.inside.setContentsMargins(0, 0, 0, 0)
+        self.inside.setSpacing(8)
+        v.addWidget(self.content)
+        self.is_open = str(settings.value(self.key, "false")).lower() == "true"
+        self.show_state()
+
+    def add(self, *widgets) -> None:
+        for w in widgets:
+            self.inside.addWidget(w)
+
+    def toggle(self) -> None:
+        self.set_open(not self.is_open)
+
+    def set_open(self, on: bool) -> None:
+        if on != self.is_open:
+            self.is_open = on
+            self.settings.setValue(self.key, on)
+            self.show_state()
+            self.folded.emit()
+
+    def show_state(self) -> None:
+        self.head.setIcon(icons.icon("chevron_down" if self.is_open else "chevron_right"))
+        self.head.setAccessibleDescription("Open" if self.is_open else "Closed")
+        self.content.setVisible(self.is_open)
+        self.help.setVisible(self.is_open and bool(self.help.text))
 
 
 def hrow(*widgets, grow: Optional[int] = None, spacing: int = 6) -> QWidget:
@@ -215,7 +271,7 @@ class Panel(QWidget):
         pass
 
 
-# ---------------------------------------------------------------------------------------------------- Aa
+# ---------------------------------------------------------------------------------------------------- lanes and labels
 
 
 class AngleSpin(FitDoubleSpinBox):
@@ -253,7 +309,11 @@ class LabelsPanel(Panel):
         self.lane_note = label("", "caption")   # what it did
         self.add(self.lane_note)
         self.gap()
-        self.add(section("Quick labels"))
+        self.add(section_help("Quick labels",
+                              "One label per lane, separated by |. The lanes follow as you type, and labels changed anywhere else show up here.",
+                              "Braces put lanes under a label: 0{L|P} is 0 over L and P. Braces nest for more rows: WT{0{L|P}|50{L|P}}.",
+                              "Row titles go first: µM: … (or Strain, µM: … from the top).",
+                              "\\n starts a new line inside a label."))
         self.quick = QPlainTextEdit()
         self.quick.setPlaceholderText("µM: Ladder|0{L|P}|50{L|P}|…")
         self.quick.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
@@ -261,9 +321,7 @@ class LabelsPanel(Panel):
         self.quick.textChanged.connect(self._quick_typed)
         self.quick.installEventFilter(self)
         self.add(self.quick)
-        self.add(label("One label per lane, separated by |. Braces put lanes under a label: 0{L|P} is 0 over L and P. "
-                       "Braces nest for more rows: WT{0{L|P}|50{L|P}}. Row titles go first: µM: … (or Strain, µM: … "
-                       "from the top). \\n starts a new line inside a label. The lanes follow as you type.", "caption"))
+        self.add(label("L|P labels two lanes, 0{L|P} puts 0 over them.", "caption"))
         self.copy_lanes = button("Copy", lambda: self.window().copy_lane_labels(), tip="Copy these lane labels as one line")
         self.add(hrow(self.copy_lanes, button("Paste", lambda: self.window().paste_lane_labels(),
                                                tip="Paste lane labels copied from another gel"), "stretch"))
@@ -277,21 +335,24 @@ class LabelsPanel(Panel):
         self.angle.setSingleStep(1)
         self.angle.setSuffix("°")
         self.angle.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
-        self.angle.setToolTip("0° is level, 90° is straight up. Press Enter to apply.")
+        self.angle.setToolTip("The angle lane labels stand at, rising to the right: 0° is level, 90° is straight up. Press Enter to apply. Each row "
+                              "of group labels has its own angle, below; row titles and band names stay level.")
         self.angle.editingFinished.connect(lambda: ws.set_label_angle(self.angle.value())
                                            if differs(self.angle, ws.project.label_angle) else None)
         self.angle_steps = Segmented([("0", "0°"), ("45", "45°"), ("90", "90°")])
         self.angle_steps.chosen.connect(lambda k: (ws.set_label_angle(float(k)), self.refresh()))   # the chosen one stays lit
         self.add(hrow(QLabel("Angle"), self.angle, "stretch", self.angle_steps))
-        self.angle_caption = label("Lane labels stand at this angle, rising to the right. Each row of group labels has its "
-                                   "own angle, below. Row titles and band names stay level.", "caption")
-        self.add(self.angle_caption)
         self.overlap = label("", "warn")
         self.set_45 = button("Set 45°", lambda: ws.set_label_angle(45))
         self.overlap_row = hrow(self.overlap, self.set_45, grow=0)
         self.add(self.overlap_row)
         self.gap()
-        self.add(section("Rows, top to bottom"))
+        self.add(section_help("Rows, top to bottom",
+                              "A group is a label over several lanes, such as a dose or a strain. To make one, drag across the lanes above the gel, "
+                              "then type its text. It goes in the row it belongs in: wider groups over narrower ones.",
+                              "Add Row makes an empty row, for groups or for one more label per lane. Quick labels shows the same rows as text."))
+        self.group_hint = label("Drag across lanes above the gel to put a label over them", "hint")
+        self.add(self.group_hint)
         self.rows_box = QVBoxLayout()
         self.rows_box.setSpacing(8)
         self.add(self.rows_box)
@@ -302,36 +363,36 @@ class LabelsPanel(Panel):
         add_row.setMenu(m)
         self.add(hrow(add_row, "stretch"))
         self.gap()
-        self.add(section("Lane labels"))
+        self.add(section_help("Lane labels", "Drag a label by its number to another lane, or right-click it to move it up or down."))
         self.lanes_grid = QGridLayout()
         self.lanes_grid.setHorizontalSpacing(8)
         self.lanes_grid.setVerticalSpacing(4)
         self.add(self.lanes_grid)
-        self.add(label("Drag a label by its number to another lane, or right-click it to move it up or down.", "caption"))
         self.gap()
         self.add(section("Title"))
         self.title = QLineEdit()
         self.title.editingFinished.connect(lambda: ws.set_title(self.title.text()) if self.title.text() != (ws.project.title or "") else None)
         self.add(self.title)
         self.gap()
-        self.add(section("Text size"))
-        self.add(hrow(QLabel("All text"), "stretch", button("A−", lambda: ws.scale_all_text(-0.5)),
-                      button("A+", lambda: ws.scale_all_text(0.5))))
+        self.sizes = FoldingSection("Text size", "textSize", ws.settings)
+        self.add(self.sizes)
+        self.sizes.add(hrow(QLabel("All text"), "stretch", button("A−", lambda: ws.scale_all_text(-0.5)),
+                            button("A+", lambda: ws.scale_all_text(0.5))))
         self.steppers = {}
         for kind, title in TEXT_KINDS:
             st = SizeStepper(ws.project.style.size_for_kind(kind))
             st.changed.connect(lambda v, k=kind: ws.set_kind_size(v, k))
             self.steppers[kind] = st
-            self.add(hrow(QLabel(title), "stretch", st))
-        self.add(label("Click one label on the figure to size just that label.", "caption"))
+            self.sizes.add(hrow(QLabel(title), "stretch", st))
+        self.sizes.add(label("Click one label on the figure to size just that label.", "caption"))
         self.gap()
-        self.add(section("Reuse on another gel"))
-        self.add(label("Labels, row titles, title, band names, ladder settings and text sizes. Lane dividers and "
-                       "ladder ticks belong to each image, and so do the names on gels other than the one with the lanes.", "caption"))
+        self.reuse_section = FoldingSection(
+            "Reuse on another gel", "reuse", ws.settings, "Copies labels, row titles, title, band names, ladder settings and text sizes.",
+            "Lane dividers and ladder ticks belong to each image, and so do the names on gels other than the one with the lanes.")
+        self.add(self.reuse_section)
         self.reuse = hrow(button("Copy Labels", lambda: self.window().copy_labels()),
                           button("Paste Labels", lambda: self.window().paste_labels(False)), "stretch")
-        self.add(self.reuse)
-        self.add(label("New gel with these labels: File menu, Ctrl+Shift+N.", "caption"))
+        self.reuse_section.add(self.reuse, label("New gel with these labels: File menu, Ctrl+Shift+N.", "caption"))
         self.box.addStretch(1)
         self._rows_sig = None
         self._lanes_sig = None
@@ -386,11 +447,12 @@ class LabelsPanel(Panel):
         if n == 0:
             self.status.setText(f"{count} lane labels ready. Place the lane dividers (L) and each label appears on its "
                                 "lane." if count else "You can type the labels before or after placing the lanes.")
-        elif count and count != n:
+        elif ws.labels_that_dont_fit is not None:
             self.status.setText(f"⚠ {count} labels for {n} lanes")
         else:
             self.status.setText("")
         self.status.setVisible(bool(self.status.text()))
+        self.group_hint.setVisible(n > 1 and not any(r.type == "groups" and r.groups for r in p.rows))
         angle = p.label_angle
         self.angle.blockSignals(True)
         if not self.angle.hasFocus():
@@ -498,7 +560,7 @@ class LabelsPanel(Panel):
             v.addWidget(hrow(QLabel("Angle"), spin, "stretch", steps))
             angle = (spin, steps)
         else:
-            v.addWidget(label("Edit these under Lane labels below, or click a label on the figure.", "caption"))
+            v.addWidget(label("One label per lane: see Lane labels below.", "caption"))
         self.rows_box.addWidget(card)
         return ri, (name, groups, underline, angle)
 
@@ -631,7 +693,8 @@ class LadderPanel(Panel):
         self.note.setProperty("caption", True)
         self.note.setOpenExternalLinks(True)
         self.add(self.note)
-        self.add(label("Sizes, largest first: edit to match your ladder", "caption"))
+        self.sizes_title = label("Sizes, largest first", "caption")
+        self.add(self.sizes_title)
         self.sizes = QLineEdit()
         self.sizes.returnPressed.connect(lambda: ws.set_ladder_sizes(self.sizes.text()))
         self.add(self.sizes)
@@ -655,8 +718,14 @@ class LadderPanel(Panel):
         self.add(hrow(self.unit_title, "stretch", self.place,
                       self.unit_auto))
         self.gap()
-        self.add(section("Ticks, top to bottom"))
-        self.add(label("Click each ladder band on the gel, top first. Each click takes the next size.", "caption"))
+        self.add(section_help("Ticks, top to bottom",
+                              "Each click on a ladder band suggests the next size in the list. Press Enter to accept it, or pick another. When you "
+                              "correct a size, the guesses around it follow.",
+                              "Skip bands that aren't ladder proteins, like the dye front."))
+        self.click_hint = label("Click each ladder band on the gel, top first", "hint")
+        self.mark = button("Mark Ladder Bands", lambda: ws.set_tool("ladder"), "primary", "Switches to the Ladder Ticks tool")
+        self.mark_row = hrow(self.mark, "stretch")
+        self.add(self.click_hint, self.mark_row)
         self.find_lane = QComboBox()
         self.find_lane.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.find_lane_text = label("", "caption")
@@ -744,6 +813,9 @@ class LadderPanel(Panel):
         self.note.setVisible(bool(note))
         set_idle(self.sizes, ", ".join(format_size(s) for s in ws.ladder_sizes))
         lad = p.ladder
+        self.sizes_title.setText(f"Sizes, largest first ({lad.unit if lad else pr.unit if pr else 'kDa'})")
+        self.click_hint.setVisible(ws.tool == "ladder")
+        self.mark_row.setVisible(ws.tool != "ladder")
         self.side.set(lad.side if lad else "left")
         set_idle(self.unit, lad.unit if lad else (pr.unit if pr else "kDa"))
         self.unit_title.setText(f"{lad.unit if lad else 'kDa'} label")
@@ -837,10 +909,11 @@ class LadderPanel(Panel):
 class NamesPanel(Panel):
     def __init__(self, ws: Workspace):
         super().__init__(ws)
-        self.add(section("Band names"))
-        self.add(hrow(button("Name a band", lambda: ws.set_tool("names"), "primary",
-                             "Switches to the band-name tool (N)"), "stretch"))
-        self.hint = label("Click the band in the lane next to the edge, then type its name.", "caption")
+        self.add(section_help("Band names", "Click the band in the lane next to the edge, then type its name. The name goes beside the gel at that "
+                                            "height."))
+        self.start = hrow(button("Name a Band", lambda: ws.set_tool("names"), "primary", "Switches to the Band Names tool"), "stretch")
+        self.add(self.start)
+        self.hint = label("Click a band next to the edge", "hint")
         self.add(self.hint)
         self.list = QVBoxLayout()
         self.list.setSpacing(8)
@@ -851,7 +924,8 @@ class NamesPanel(Panel):
 
     def refresh(self):
         ws, p = self.ws, self.ws.project
-        self.hint.setVisible(not p.annotations)
+        self.hint.setVisible(ws.tool == "names")
+        self.start.setVisible(ws.tool != "names")
         sig = len(p.annotations)
         if sig != self._sig:
             self._sig = sig
@@ -1006,8 +1080,16 @@ class Inspector(QFrame):
         tabs.setContentsMargins(10, 0, 10, 4)
         tabs.setSpacing(4)
         self.tab_buttons = {}
-        for key, title, _icon in TABS:
-            b = button("", lambda _=False, k=key: ws.choose_tab(k), "tab", title)
+        for key, title, contents, _icon in TABS:
+            b = QToolButton()
+            b.setProperty("tab", True)
+            b.setText(title)
+            b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            b.setToolTip(contents)
+            b.clicked.connect(lambda _=False, k=key: ws.choose_tab(k))
             b.setCheckable(True)
             b.setIconSize(QSize(18, 18))
             b.setAccessibleName(title)
@@ -1035,6 +1117,8 @@ class Inspector(QFrame):
         self.scroll.setWidget(self.holder)
         self._current = None
         for c in self.panels["figure"].cards.values():
+            c.folded.connect(self._fit_width)
+        for c in self.folding:
             c.folded.connect(self._fit_width)
         ws.changed.connect(self.refresh)
         ws.view_changed.connect(self.refresh)
@@ -1072,14 +1156,29 @@ class Inspector(QFrame):
             self.panels[tab].refresh()
             self._fit_width()   # what the panel now shows may need more room
 
+    @property
+    def folding(self) -> list:
+        p = self.panels["labels"]
+        return [p.sizes, p.reuse_section]
+
     def retheme(self):
-        for key, _title, name in TABS:
+        for key, _title, _contents, name in TABS:
             self.tab_buttons[key].setIcon(icons.icon(name))
+        if hasattr(self, "panels"):
+            for c in self.folding:
+                c.show_state()
 
     def reveal(self, card: str):
         """The card of the Figure tab a tool, a menu or the badge asked for: opened, and scrolled to the top once laid out."""
-        c = self.panels["figure"].reveal(card)
+        self._scroll_to(self.panels["figure"].reveal(card))
 
+    def show_text_sizes(self):
+        """The text sizes of the Lanes tab (the button in the row of tools)."""
+        c = self.panels["labels"].sizes
+        c.set_open(True)
+        self._scroll_to(c)
+
+    def _scroll_to(self, c: QWidget):
         def go():
             if c.isVisible():
                 self.scroll.verticalScrollBar().setValue(c.mapTo(self.holder, QPoint(0, 0)).y() - 8)

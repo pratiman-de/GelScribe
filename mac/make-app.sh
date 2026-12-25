@@ -9,7 +9,7 @@ CONFIG="${1:-release}"
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 BUILD="$ROOT/.build/$CONFIG"
 APP="${GELSCRIBE_APP:-$ROOT/GelScribe.app}"
-VERSION="1.0.0"   # the one place the version is set; the app and `gelscribe --version` read it from Info.plist
+VERSION="1.0.1"   # the one place the version is set; the app and `gelscribe --version` read it from Info.plist
 # The build number is what Sparkle compares, so it has to grow with every release: 1.0.0 is 10000, 1.2.3 is 10203
 IFS=. read -r MAJOR MINOR PATCH <<< "$VERSION"
 BUILD_NUMBER=$((MAJOR * 10000 + MINOR * 100 + PATCH))
@@ -46,6 +46,8 @@ for bundle in "$BUILD"/*.bundle; do
   [ -e "$bundle" ] && cp -R "$bundle" "$APP/Contents/Resources/"
 done
 [ -f "$ROOT/Resources/AppIcon.icns" ] && cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/"
+# File › Open Example opens a copy of it (Tools/make-example-project.sh makes it)
+cp -R "$ROOT/Resources/Example.gelscribe" "$APP/Contents/Resources/"
 # the About window shows Credits.rtf under the copyright (the GitHub link)
 [ -f "$ROOT/Resources/Credits.rtf" ] && cp "$ROOT/Resources/Credits.rtf" "$APP/Contents/Resources/"
 

@@ -9,7 +9,7 @@ from typing import Optional
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QImage, QKeyEvent, QMouseEvent, QPainter, QPainterPath, QPen,
                            QPolygonF, QWheelEvent)
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QApplication, QWidget
 
 from ..core import ops
 from ..core import render
@@ -31,6 +31,7 @@ class Canvas(MeasureCanvas, QWidget):
     name_editor = Signal(int, QPoint)
     text_editor = Signal(object, QPoint)     # Role
     lane_editor = Signal(int, QPoint)        # the label of a lane that has none yet
+    group_editor = Signal(int, int)          # a new group over these lanes (first, last)
     zoom_changed = Signal(int)
 
     def __init__(self, ws: Workspace):
@@ -40,6 +41,7 @@ class Canvas(MeasureCanvas, QWidget):
         self.pan = QPointF(0, 0)
         self.drag = None
         self.press = None
+        self.group_lanes: Optional[tuple] = None   # the lanes the group label being typed will stand over, marked until it is there
         self.gel_press: Optional[QPointF] = None   # where a gel was pressed, until it has moved far enough to be a drag
         self.view_before = (None, QPointF(0, 0))   # the zoom and pan when the mouse went down, for cancel_drag
         self.hover: Optional[QPointF] = None
@@ -200,6 +202,7 @@ class Canvas(MeasureCanvas, QWidget):
             self._draw_guides(p, l)
             if ws.tool == "measure":
                 self._draw_boxes(p)
+        self._draw_group(p)
 
     def _draw_gel(self, p: QPainter, l: FigureLayout, smooth: bool):
         """The gel of the figure, painted from each gel's own cached picture, placed as the stack places it (cut to its
@@ -581,6 +584,72 @@ class Canvas(MeasureCanvas, QWidget):
         return QRectF(gel.right() - 4 if a.side == "right" else gel.left() - 20, y - 7, 24, 14)
 
     # helpers
+    def _draw_group(self, p: QPainter):
+        """The lanes a group label is being put over; before that, the lane under the pointer where a drag would begin."""
+        ws, lanes, faint, h = self.ws, self.group_lanes, False, self.hover
+        if self.drag is not None and self.drag[0] == "group":
+            lanes = tuple(sorted(self.drag[1:3]))
+        if (lanes is None and self.drag is None and h is not None and ws.show_guides and ws.tool in ("lanes", "select")
+                and QApplication.activePopupWidget() is None and self.hit_text(h) is None):
+            lane = self.group_start(h)
+            lanes, faint = None if lane is None else (lane, lane), True
+        r = self.group_rect(*lanes) if lanes is not None else None
+        if r is None:
+            return
+
+        def color(alpha: int) -> QColor:
+            return QColor(ACCENT.red(), ACCENT.green(), ACCENT.blue(), alpha)
+        p.setPen(QPen(color(115 if faint else 255), 1 if faint else 1.5))
+        p.setBrush(color(26 if faint else 51))
+        p.drawRoundedRect(r, 5, 5)
+        a, b = lanes
+        self._badge(p, "drag across lanes to group them" if faint else f"lane {a}" if a == b else f"lanes {a}–{b}",
+                    QPointF(r.center().x(), r.top() - 11), color(191 if faint else 255), QColor(255, 255, 255))
+
+    # ------------------------------------------------------------------------------------------------ groups over lanes
+
+    def nearest_lane(self, pt: QPointF) -> Optional[int]:
+        """The lane (numbered as the figure's) whose middle is nearest to pt, of those in view."""
+        x = self.view_px(pt)[0]
+        return min(((abs(c - x), i + 1) for i, c in enumerate(self.ws.lane_columns()) if c is not None), default=(0, None))[1]
+
+    def group_start(self, pt: QPointF) -> Optional[int]:
+        """The lane where a drag that begins at pt starts a group: above the gel, on a lane or group label or on nothing. None elsewhere."""
+        gel, columns = self.gel_view(), self.ws.lane_columns()
+        if not (pt.y() < gel.top() - 7 and gel.left() <= pt.x() <= gel.right()) or sum(c is not None for c in columns) < 2:
+            return None   # (a divider's handle is at the gel's edge)
+        r = self.group_rect(1, len(columns))
+        if r is None or pt.y() <= r.top() - 40:
+            return None
+        t = self.hit_text(pt)
+        return self.nearest_lane(pt) if t is None or t.role.kind in ("laneLabel", "groupLabel") else None
+
+    def _begin_group(self, pt: QPointF) -> bool:
+        lane = self.group_start(pt)
+        if lane is None:
+            return False
+        t = self.hit_text(pt)
+        self.ws.selection = None if t is None else ("text", t.role)
+        self.press = None if t is None else (pt, ("text", t.role))   # a click edits it, a drag goes over the lanes (release tells them apart)
+        self.drag = ("group", lane, lane, None if t is None else t.role)
+        return True
+
+    def group_rect(self, first: int, last: int) -> Optional[QRectF]:
+        """The room over lanes first to last, from the gel up past the labels, in view points."""
+        l, columns = self.ws.shown_layout, self.ws.lane_columns()
+        if l is None or first < 1 or last > len(columns):
+            return None
+        over, every = [c for c in columns[first - 1:last] if c is not None], [c for c in columns if c is not None]
+        if not over:
+            return None
+        gaps = sorted(b - a for a, b in zip(every, every[1:]))
+        half = (gaps[len(gaps) // 2] if gaps else l.gel_rect.w / l.pt_per_px) / 2
+        gel = self.gel_view()
+        x0, x1 = max(gel.left(), self.px_view(over[0] - half, 0).x()), min(gel.right(), self.px_view(over[-1] + half, 0).x())
+        labels = min((self._text_view(t).top() for t in l.texts if t.role.kind in ("laneLabel", "groupLabel", "rowName")), default=gel.top())
+        top = min(labels - 5, gel.top() - 26)
+        return QRectF(x0, top, max(x1 - x0, 1), gel.top() - 2 - top)
+
     def _text_view(self, t) -> QRectF:
         b = t.bounds
         return self.rect_view(b.x, b.y, b.w, b.h).adjusted(-3, -2, 3, 2)
@@ -618,7 +687,6 @@ class Canvas(MeasureCanvas, QWidget):
         p.drawText(r, Qt.AlignmentFlag.AlignCenter, s)
 
     def _modifiers(self):
-        from PySide6.QtWidgets import QApplication
         return QApplication.keyboardModifiers()
 
     def tick_anchor(self, i: int) -> tuple[QPoint, bool]:
@@ -836,7 +904,7 @@ class Canvas(MeasureCanvas, QWidget):
                     ws.selection = ("divider", i)
                     d = ws.lane_set.dividers[i]
                     self.drag = ("divider", i, part, type(d)(d.x_top, d.x_bottom, d.dot_y), q.to_piece(*px))
-            elif self._edit_label(pt):
+            elif self._begin_group(pt) or self._edit_label(pt):
                 pass
             elif in_gel and under is not None:
                 if under.strip != ws.active_strip:
@@ -863,7 +931,7 @@ class Canvas(MeasureCanvas, QWidget):
                     ws.selection = ("divider", i)
                     d = ws.project.lanes.dividers[i]
                     self.drag = ("divider", i, part, type(d)(d.x_top, d.x_bottom, d.dot_y), px)
-            elif self._edit_label(pt):
+            elif self._begin_group(pt) or self._edit_label(pt):
                 pass
             elif in_gel:
                 ws.add_divider(float(sround(px[0])), float(sround(min(max(px[1], ws.crop.y0), ws.crop.y1))))
@@ -919,7 +987,7 @@ class Canvas(MeasureCanvas, QWidget):
                 ws.selection = ("name", i)
                 self.press = (pt, ("name", i))
                 self.drag = ("name", i)
-            elif self._edit_label(pt):
+            elif self._begin_group(pt) or self._edit_label(pt):
                 pass
             elif in_gel and under is not None and stack.has_strips and not ws.shows_gel:
                 # a click chose the gel under it; dragging moves it sideways, to line its lanes up under the dividers (side by
@@ -1001,9 +1069,14 @@ class Canvas(MeasureCanvas, QWidget):
             self.drag = ("unit", ws.shown_layout.pixel(t.bounds.mid_x, t.bounds.mid_y)[1], pt)
         else:
             ws.selection = ("text", role)
-            r = self._text_view(t)
-            self.text_editor.emit(role, self.mapToGlobal(QPoint(int(r.left()), int(r.bottom()) + 6)))
+            self._open_text(role, pt)
         return True
+
+    def _open_text(self, role, pt: QPointF) -> None:
+        """The editor of a figure label, right below it (or by pt, where it was pressed)."""
+        t = next((t for t in self.ws.shown_layout.texts if t.role == role), None)
+        r = self._text_view(t) if t is not None and role.kind != "ladderUnit" else None
+        self.text_editor.emit(role, self._global(pt) if r is None else self.mapToGlobal(QPoint(int(r.left()), int(r.bottom()) + 6)))
 
     def mouseMoveEvent(self, e: QMouseEvent):
         pt = e.position()
@@ -1072,6 +1145,10 @@ class Canvas(MeasureCanvas, QWidget):
             self.drag = ("box", self._box_dragged(d[1], pt))
         elif d[0] == "level":
             self.drag = ("level", d[1], self.to_model(pt))
+        elif d[0] == "group":
+            lane = self.nearest_lane(pt)
+            if self.press is None and lane is not None:
+                self.drag = ("group", d[1], lane, d[3])
         elif d[0] == "unit" and self.press is None:
             ws.move_unit(d[1] + (pt.y() - d[2].y()) / (self.scale() * ws.shown_layout.pt_per_px))
         self.update()
@@ -1103,6 +1180,12 @@ class Canvas(MeasureCanvas, QWidget):
                 ws.straighten(d[1], d[2])
             elif kind == "unit":
                 ws.end_gesture("Move Unit Label")
+            elif kind == "group":
+                if d[1] != d[2]:
+                    self.press = None
+                    self.group_editor.emit(min(d[1], d[2]), max(d[1], d[2]))
+                elif d[3] is not None and self.press is None:   # a click with a little shake
+                    self.press = (e.position(), ("text", d[3]))
         if self.press is not None:   # pressed and let go without moving: edit it
             pt, target = self.press
             self.press = None
@@ -1111,7 +1194,7 @@ class Canvas(MeasureCanvas, QWidget):
             elif target[0] == "name":
                 self.name_editor.emit(target[1], self._global(pt))
             elif target[0] == "text":
-                self.text_editor.emit(target[1], self._global(pt))
+                self._open_text(target[1], pt)
         self.update_cursor()
         self.update()
 

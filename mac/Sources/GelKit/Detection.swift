@@ -78,7 +78,7 @@ public enum Detect {
     }
 
     /// Averages blocks of `g` × `g` pixels.
-    private static func shrunk(_ m: GrayImage, _ g: Int) -> GrayImage {
+    static func shrunk(_ m: GrayImage, _ g: Int) -> GrayImage {
         guard g > 1 else { return m }
         let W = m.width / g, k = min(g, m.height), H = m.height / k, share = 1 / Float(g * k)
         var px = [Float](repeating: 0, count: W * H)

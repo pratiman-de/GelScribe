@@ -4,8 +4,9 @@ import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// The tools, in the order of the inspector's tabs: the image is made ready first, then what goes on it.
 enum Tool: String, CaseIterable, Identifiable {
-    case select, lanes, ladder, names, measure, crop, straighten, pan
+    case select, straighten, crop, lanes, ladder, names, measure, pan
     var id: String { rawValue }
 
     var title: String {
@@ -70,10 +71,24 @@ enum Tool: String, CaseIterable, Identifiable {
     }
 }
 
+/// The inspector's tabs, in the order a figure is made: the image first, then what goes on it.
 enum InspectorTab: String, CaseIterable, Identifiable {
-    case labels, ladder, names, measure, figure, export
+    case figure, labels, ladder, names, measure, export
     var id: String { rawValue }
     var title: String { self == .labels ? "Lanes and labels" : rawValue.capitalized }
+    /// The name under its icon.
+    var shortTitle: String { self == .labels ? "Lanes" : title }
+    /// What is in it, for the bubble under it.
+    var contents: String {
+        switch self {
+        case .figure: "Gels, contrast, crop, rotate, size, font"
+        case .labels: "Lanes, lane labels, groups, title"
+        case .ladder: "Ladder sizes and ticks"
+        case .names: "Names beside the bands"
+        case .measure: "Boxes around bands, and their signal"
+        case .export: "PDF, TIFF, PNG, SVG"
+        }
+    }
     var symbol: String {
         switch self {
         case .labels: Tool.lanes.symbol   // the Lane tool's own icon: the tool opens this tab, so they look alike
@@ -222,6 +237,15 @@ final class Workspace {
         let image = document.imageData.flatMap { Self.openingNote([(project.image, $0)]) }
         let lines = [image, LabelScheme.carriedNote(project.annotations.count)].compactMap { $0 }
         say(lines.isEmpty ? nil : lines.joined(separator: "\n"))
+    }
+
+    /// An empty window's project becomes a copy of the example, as it is: none of the settings for new gels apply to it.
+    func startFromExample(_ pkg: GelPackage) {
+        document.adopt(package: pkg, actionName: "Open Example", asNew: false, undoManager: undoManager)
+        refreshCaches()
+        chooseTab(.figure)
+        zoomRequest = .fit
+        say(done: ExampleProject.note)
     }
 
     /// A click on an inspector tab: the tool follows, as the tab follows the tool. Figure and Export have no tool of
@@ -554,7 +578,7 @@ final class Workspace {
     /// Every note goes: another figure or gel is chosen, or a step was undone or redone.
     func clearNotes() {
         alignNote = nil; linkNote = nil; measureNote = nil
-        laneFindNote = nil; ladderFindNote = nil; lastError = nil
+        laneFindNote = nil; ladderFindNote = nil; lastError = nil; lastAngleGuess = nil
         figureWidthAsked = nil
         if doneNote?.files.isEmpty == true { doneNote = nil }   // (a file that was saved is still there)
     }
@@ -1327,7 +1351,7 @@ final class Workspace {
 
     /// The chosen gel's crop when the Crop tool began (or when the gel was chosen in it), for Esc to put back, and how the gel was
     /// turned then: once it is turned another way the old crop would be of other pixels.
-    private struct CropBackup {
+    fileprivate struct CropBackup {
         var gel: UUID?   // nil: the gel with the lanes
         var crop: PixelRect?
         var left, right, top, bottom: Double?
@@ -1756,21 +1780,53 @@ final class Workspace {
     }
 
     /// A size the user chose, so it's no longer a guess. Something that isn't a size (zero, negative, not a number) is no size.
+    /// When it corrects a guess, the sizes that are still guesses follow it, in the same step.
     func setTick(_ id: UUID, size: Double?, ignore: Bool? = nil) {
-        edit("Set Band Size") { p in Self.setTick(&p, id, size: size, ignore: ignore) }
+        let sizes = ladderSizes
+        var followed = 0
+        edit("Set Band Size") { p in followed = Self.setTick(&p, id, size: size, ignore: ignore, sizes: sizes) }
+        sayFollowed(followed)
+    }
+
+    /// The same for a size being typed: the guesses follow what the field says now, whatever half-typed size it went through.
+    func typeTick(_ id: UUID, size: Double?) {
+        let field = "tick \(id)", sizes = ladderSizes
+        if tickTyping?.field != field || typingRun?.field != field || typingRun?.last != project { tickTyping = (field, project.ladder?.bands ?? []) }
+        let start = tickTyping?.bands ?? []
+        var followed = 0
+        typing(field) {
+            edit("Set Band Size") { p in
+                for b in start {
+                    if let i = p.ladder?.bands.firstIndex(where: { $0.id == b.id }) { p.ladder!.bands[i] = b }
+                }
+                followed = Self.setTick(&p, id, size: size, sizes: sizes)
+            }
+        }
+        sayFollowed(followed)
+    }
+    /// The ticks as they were when typing in a size field began.
+    @ObservationIgnored private var tickTyping: (field: String, bands: [LadderBand])?
+
+    private func sayFollowed(_ n: Int) {
+        guard n > 0 else { return }
+        ladderFindNote = "\(n == 1 ? "One other guessed size" : "\(n) other guessed sizes") changed to agree with yours. Undo takes it all back."
     }
 
     /// The same on any project (an editor's figure may not be the one on view any more). With a size it is a ladder band, also one that
-    /// was marked as none.
-    static func setTick(_ p: inout GelProject, _ id: UUID, size: Double?, ignore: Bool? = nil) {
-        guard let i = p.ladder?.bands.firstIndex(where: { $0.id == id }) else { return }
-        let size = size.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+    /// was marked as none. `sizes`: the ladder's list, for the guesses to follow a corrected one. Returns how many others changed.
+    @discardableResult
+    static func setTick(_ p: inout GelProject, _ id: UUID, size: Double?, ignore: Bool? = nil, sizes: [Double] = []) -> Int {
+        guard let i = p.ladder?.bands.firstIndex(where: { $0.id == id }) else { return 0 }
+        let size = size.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }, before = p.ladder!.bands[i].size
         p.ladder!.bands[i].size = size
         p.ladder!.bands[i].auto = false
         if let ignore = ignore ?? (size == nil ? nil : false) {
             p.ladder!.bands[i].ignore = ignore
             if ignore { p.ladder!.bands[i].size = nil }
         }
+        // a tick that had no size corrects nothing
+        guard before != nil, p.ladder!.bands[i].size != nil, before != p.ladder!.bands[i].size else { return 0 }
+        return GelOps.settleGuesses(&p, around: id, sizes: sizes)
     }
 
     func confirmTicks() {
@@ -2120,9 +2176,50 @@ final class Workspace {
         guard hypot(b.x - a.x, b.y - a.y) > 20 else { return }
         let delta = GelOps.levelingAngle(from: (Double(a.x), Double(a.y)), to: (Double(b.x), Double(b.y)))
         guard abs(delta) >= 0.01 else { return }
+        level(by: delta)
+    }
+
+    /// Turns the chosen gel by `delta` more, once the user has agreed when that means giving up its original pixels.
+    private func level(by delta: Double) {
         if refuseLinkedRotation(to: activeRotation + delta) { return }   // before asking about Keep original pixels: that alone won't do
         if activeStrict { pendingStraighten = delta; return }
         setRotation(activeRotation + delta)
+    }
+
+    /// What Suggest Angle found for a gel, as it was then.
+    struct AngleGuess {
+        /// The turn that would level it; nil when there is nothing to turn.
+        var turn: Double?
+        var note: String
+        fileprivate var gel: UUID?, picture: CropBackup
+    }
+    private var lastAngleGuess: AngleGuess?
+    /// Suggest Angle's answer while it is still about the gel on view as it stands: another gel, angle, turn or flip ends it.
+    var angleGuess: AngleGuess? {
+        guard let g = lastAngleGuess, g.gel == chosenGel, let now = cropNow(gel: g.gel), g.picture.isOfTheSamePixels(as: now) else { return nil }
+        return g
+    }
+
+    /// Measures how far the chosen gel's bands are from level, in what the figure shows of it. Nothing turns until the user applies it.
+    func suggestAngle() {
+        refreshCaches(settle: true)   // right after a turn the pixels are still those of the old angle
+        guard let map = activeDark, let picture = cropNow(gel: chosenGel) else { return }
+        let whole = PixelRect(x0: 0, y0: 0, x1: Double(map.width), y1: Double(map.height))
+        let tilt = map.tilt(inside: activeStrip == nil ? crop : activeStripRect ?? whole)
+        // to a tenth: the bands of a gel seldom agree better than that
+        let turn = tilt.map { ($0.degrees * 10).rounded() / 10 }
+        let note = switch (tilt, turn) {
+        case (let t?, let d?) where d != 0:
+            t.isRough ? "The bands lean about this much, but they don't agree well. Check it against a row you trust." : "Levels the bands."
+        case (_?, _): "The bands are level already."
+        default: "The bands here are too few or too uneven to tell. Drag along a row with Straighten instead."
+        }
+        lastAngleGuess = AngleGuess(turn: turn == 0 ? nil : turn, note: note, gel: chosenGel, picture: picture)
+    }
+
+    func applySuggestedAngle() {
+        guard let d = angleGuess?.turn else { return }
+        level(by: d)
     }
 
     func confirmStraighten() {
@@ -2522,6 +2619,13 @@ final class Workspace {
 
     /// "µM: Ladder|0{L|P}|…" for the current project.
     var laneLabelShorthand: String { QuickLabels.shorthand(project) }
+
+    /// How many lanes the labels are for, when the figure has another number of them. Groups alone may leave lanes at the end free.
+    var labelsThatDontFit: Int? {
+        let n = QuickLabels.laneCount(in: laneLabelShorthand), p = project
+        let named = p.rows.contains { $0.type == .lanes && $0.labels.contains { !$0.isEmpty } }
+        return n > p.laneCount || (named && n > 0 && n < p.laneCount) ? n : nil
+    }
 
     /// Whether there are lane labels to turn: a row of them.
     var hasLaneLabels: Bool { project.rows.contains { $0.type == .lanes } }

@@ -33,18 +33,19 @@ from ..core.model import (SIDE_SCALES, BandAnnotation, ChannelLevels, DisplayCha
 from ..core.overlay import note as overlay_note
 from ..core.package import GelPackage, is_gelscribe_folder, is_plain_name, name_key, names_in, opening_notes
 from ..core.scheme import LabelScheme
-from . import new_scans, settings
+from ..core.tilt import tilt_inside
+from . import example, new_scans, settings
 from .figure_actions import FigureActions
 from .measure import MeasureActions
 
-TOOLS = [  # id, title, key, hint
+TOOLS = [  # id, title, key, hint; in the order of the inspector's tabs: the image is made ready first, then what goes on it
     ("select", "Select", "V", "Click a label to edit · drag to move"),
-    ("lanes", "Lane Dividers", "L", "Click between lanes · drag an end to tilt · Alt-click to delete"),
+    ("straighten", "Straighten", "R", "Drag along a band row or a lane edge · the image turns to level it"),
+    ("crop", "Crop", "C", "Drag edges or corners · Enter keeps it · Esc puts it back"),
+    ("lanes", "Lane Dividers", "L", "Click between lanes · drag an end to tilt · drag above the gel to group lanes · Alt-click to delete"),
     ("ladder", "Ladder Ticks", "K", "Click a ladder band · snaps to its center (Alt = free)"),
     ("names", "Band Names", "N", "Click a band to name it · snaps to its center (Alt = free)"),
     ("measure", "Measure", "M", "Click a band to box it · drag to draw a box · Alt-click to delete"),
-    ("crop", "Crop", "C", "Drag edges or corners · Enter keeps it · Esc puts it back"),
-    ("straighten", "Straighten", "R", "Drag along a band row or a lane edge · the image turns to level it"),
     ("pan", "Pan", "H", "Drag to move · Ctrl+scroll or pinch to zoom"),
 ]
 TOOL_TITLE = {t[0]: t[1] for t in TOOLS}
@@ -66,6 +67,14 @@ def display_key(d: DisplaySettings) -> tuple:
 CONTRAST_CHANNELS = [("all", "All", None), ("red", "Red", 0), ("green", "Green", 1), ("blue", "Blue", 2)]
 CHANNEL_INDEX = {key: i for key, _title, i in CONTRAST_CHANNELS}
 CHANNEL_TITLE = {key: title for key, title, _i in CONTRAST_CHANNELS}
+
+
+@dataclass(frozen=True)
+class AngleGuess:
+    """What Suggest Angle found for a gel, as it was then."""
+    turn: Optional[float]   # the turn that would level it; None when there is nothing to turn
+    note: str
+    of: tuple               # the gel and its picture (_crop_now, without the crop)
 
 
 @dataclass(frozen=True)
@@ -311,6 +320,7 @@ class Workspace(FigureActions, MeasureActions, QObject):
         self.tool_note: Optional[str] = None
         #: what the last Find Bands did, shown under its button
         self.ladder_find_note: Optional[str] = None
+        self._angle_guess: Optional[AngleGuess] = None
         #: what Find Lanes did, shown under its button
         self.lane_find_note: Optional[str] = None
         self._note_states: dict = {}   # what each note was said of, so it goes when that changes (see _drop_old_notes)
@@ -444,6 +454,7 @@ class Workspace(FigureActions, MeasureActions, QObject):
     def adopt_image(self, path: Path) -> None:
         """Starts the project around an image (the drop zone, Choose Image). Undoable, back to the empty window."""
         self.adopt_package(new_scans.new_package(path, self.settings))
+        self.choose_tab("figure")   # the image first, then what goes on it
         self.look_for_second_channel(path)   # a LI-COR scan's other channel, offered once (only while it is the one gel)
         self.say(self.opening_note([(Path(path).name, self.image_data)]))
 
@@ -452,6 +463,13 @@ class Workspace(FigureActions, MeasureActions, QObject):
         self._replace_figure(new_scans.adjusted(pkg, 0, self.settings) if as_new else pkg, name)
         self.quick_labels = ql.shorthand(self.project)
         self.view_changed.emit()
+
+    def start_from_example(self) -> None:
+        """An empty window's project becomes a copy of the example, as it is: none of the settings for new gels apply to it."""
+        self.adopt_package(example.package(), "Open Example", as_new=False)
+        self.choose_tab("figure")
+        self.zoom_request.emit("fit")
+        self.say_done(example.NOTE)
 
     @staticmethod
     def opening_note(files: list) -> Optional[str]:
@@ -575,7 +593,7 @@ class Workspace(FigureActions, MeasureActions, QObject):
     def clear_notes(self) -> None:
         """Every note goes: another figure or gel is chosen, or a step was undone or redone."""
         self.align_note = self.link_note = self.measure_note = None
-        self.lane_find_note = self.ladder_find_note = self.last_error = None
+        self.lane_find_note = self.ladder_find_note = self.last_error = self._angle_guess = None
         self._width_asked = None
 
     @staticmethod
@@ -2078,19 +2096,28 @@ class Workspace(FigureActions, MeasureActions, QObject):
         self._say_note("ladder", result[0].summary(len(sizes)) if result and result[0] else None)
 
     def set_tick(self, i: int, size: Optional[float], ignore: Optional[bool] = None) -> None:
-        """A size the user chose, so it's no longer a guess. With a size it is a ladder band, also one that was marked as none."""
+        """A size the user chose, so it's no longer a guess. With a size it is a ladder band, also one that was marked as none.
+        When it corrects a guess, the sizes that are still guesses follow it, in the same step."""
         skip = ignore if ignore is not None else (None if size is None else False)
+        sizes, followed = self.ladder_sizes, [0]
 
         def fn(p):
             if not p.ladder or i >= len(p.ladder.bands):
                 return
             b = p.ladder.bands[i]
+            before = b.size
             b.size, b.auto = size, False
             if skip is not None:
                 b.ignore = skip
                 if skip:
                     b.size = None
+            if before is not None and b.size is not None and before != b.size:   # a tick that had no size corrects nothing
+                followed[0] = ops.settle_guesses(p, b, sizes)
         self.edit("Set Band Size", fn)
+        if followed[0]:
+            what = "One other guessed size" if followed[0] == 1 else f"{followed[0]} other guessed sizes"
+            self._say_note("ladder", f"{what} changed to agree with yours. Undo takes it all back.")
+            self.view_changed.emit()
 
     def move_tick(self, i: int, y: float) -> None:
         def fn(p):
@@ -2387,7 +2414,10 @@ class Workspace(FigureActions, MeasureActions, QObject):
         """Levels the line a→b (image pixels). In a Strict project this first asks to turn Strict off."""
         if math.hypot(b[0] - a[0], b[1] - a[1]) <= 20 or self.gel_size(self.active_strip) is None:
             return
-        delta = ops.leveling_angle(a, b)
+        self._level(ops.leveling_angle(a, b))
+
+    def _level(self, delta: float) -> None:
+        """Turns the chosen gel by delta more, once the user has agreed when that means giving up its original pixels."""
         if abs(delta) < 0.01:
             return
         if self._refuses_linked_rotation(self.active_rotation + delta):   # before asking about Keep original pixels: that won't do
@@ -2396,6 +2426,60 @@ class Workspace(FigureActions, MeasureActions, QObject):
             self.ask_straighten.emit(delta)
             return
         self.set_rotation(self.active_rotation + delta)
+
+    @property
+    def angle_guess(self) -> Optional[AngleGuess]:
+        """Suggest Angle's answer while it is still about the gel on view as it stands: another gel, angle, turn or flip ends it."""
+        g, now = self._angle_guess, self._crop_now(self._active_uid)
+        return g if g is not None and now is not None and g.of == (now[0], now[2]) else None
+
+    def suggest_angle(self) -> None:
+        """Measures how far the chosen gel's bands are from level, in what the figure shows of it. Nothing turns until the user
+        applies it."""
+        self.settle()   # right after a turn the pixels are still those of the old angle
+        k, w, now = self.active_strip, self.active_working, self._crop_now(self._active_uid)
+        if w is None or now is None:
+            return
+        rect = self.crop if k is None else self.active_strip_rect or PixelRect(0, 0, w.width, w.height)
+        found = tilt_inside(w.darkness(self.active_display.bands_dark), rect)
+        turn = None if found is None else sround(found.degrees * 10) / 10   # the bands of a gel seldom agree better than a tenth
+        if found is None:
+            note = "The bands here are too few or too uneven to tell. Drag along a row with Straighten instead."
+        elif not turn:
+            note = "The bands are level already."
+        elif found.is_rough:
+            note = "The bands lean about this much, but they don't agree well. Check it against a row you trust."
+        else:
+            note = "Levels the bands."
+        self._angle_guess = AngleGuess(turn or None, note, (now[0], now[2]))
+        self.view_changed.emit()
+
+    def apply_suggested_angle(self) -> None:
+        g = self.angle_guess
+        if g is not None and g.turn is not None:
+            self._level(g.turn)
+
+    @property
+    def labels_that_dont_fit(self) -> Optional[int]:
+        """How many lanes the labels are for, when the figure has another number of them. Groups alone may leave lanes at the end free."""
+        p = self.project
+        n = ql.lane_count(ql.shorthand(p))
+        named = any(r.type == "lanes" and any(r.labels) for r in p.rows)
+        return n if n > p.lane_count or (named and 0 < n < p.lane_count) else None
+
+    def lane_columns(self) -> list:
+        """The figure column each lane's label stands over, by lane number; None for a lane that isn't in view (as the layout has it)."""
+        p, g = self.project, self.shown_stack
+        if g is None:
+            return []
+        if g.side_by_side:
+            return p.figure_lanes(g)[0]
+        out = []
+        for n in range(1, p.lane_count + 1):
+            slot = p.lane_slot(n)
+            x = p.lanes.centers[slot[1] - 1] if slot is not None and slot[0] is None else None
+            out.append(x if x is not None and g.crop.x0 <= x <= g.crop.x1 else None)
+        return out
 
     def confirm_straighten(self, delta: float) -> None:
         sizes, k, size = list(self.strip_sizes), self.active_strip, self.gel_size(self.active_strip)
@@ -3162,6 +3246,6 @@ class Workspace(FigureActions, MeasureActions, QObject):
         self.adopt_image(paths[0])
         failed = self.add_gels(paths[1:])
         if len(paths) > 1:
-            self.choose_gel(None)   # lanes first, on the gel that has them
-            self.choose_tab("labels")
+            self.choose_gel(None)   # the gel that has the lanes first
+            self.choose_tab("figure")
         return failed

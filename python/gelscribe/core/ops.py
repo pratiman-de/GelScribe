@@ -14,7 +14,7 @@ from . import ladder_pattern
 from . import labels as ql
 from .detect import LaneLine
 from .ladders import LadderPreset, LadderSystem
-from .model import (BandAnnotation, BandBox, GelProject, LabelRow, Ladder, LadderBand, LaneDivider, LaneGeometry, Line,
+from .model import (BandAnnotation, BandBox, GelProject, LabelGroup, LabelRow, Ladder, LadderBand, LaneDivider, LaneGeometry, Line,
                     PixelRect, _is_sane_box, flip_mirrors, flip_word, sround)
 
 # ---------------------------------------------------------------------------------------------------- lanes
@@ -924,6 +924,119 @@ def reassign_ladder(p: GelProject, sizes: list, strip: Optional[int], systems: O
             b.auto = b.size is not None
 
 
+def settle_guesses(p: GelProject, tick, sizes: list, systems: Optional[list] = None) -> int:
+    """After the user has said what size tick (one of p.ladder.bands) is: the sizes that are still guesses on its gel move so that
+    they agree with it. Of the ways to give the list's sizes in order that keep every size the user set, this takes the one whose
+    log(size) runs most evenly down the lane, a size skipped between two bands counting against it. A guess at the bottom for which
+    no size is left loses its size. The gels under it that carry its ladder on are then guessed again, unless one of their sizes is
+    the user's.
+
+    Only guesses change, never a size the user set. Nothing changes when the tick's size isn't in sizes, or when the user's own sizes
+    can't all be right in this order. Returns how many ticks changed."""
+    sizes = list(sizes)
+    if (p.ladder is None or not any(b is tick for b in p.ladder.bands) or tick.ignore or tick.size not in sizes
+            or not p.is_in_figure(tick.strip, tick.y)):
+        return 0
+    strip, before = tick.strip, [(b, b.size, b.auto) for b in p.ladder.bands]
+    if systems is None:
+        systems = _library_systems(p, sizes)
+    ticks = _ladder_ticks(p, strip)
+    bands = sorted((b for b in ticks if b.strip == strip and b.size is not None), key=lambda b: b.y)
+
+    def place(size: float) -> Optional[int]:
+        return sizes.index(size) if size in sizes else None
+
+    # where in the list each size of the user's own is; one that isn't in it says nothing about the others
+    fixed = {i: place(b.size) for i, b in enumerate(bands) if not b.auto and b.size in sizes}
+    under = [b for b in ticks if p.position_of(b.strip) > p.position_of(strip)]
+    theirs = [b for b in under if not b.auto and b.size is not None]
+    end = min((place(b.size) for b in theirs if b.size in sizes), default=len(sizes))
+    given = sizes_agreeing([b.y for b in bands], fixed, _first_size(p, strip, sizes), end, _size_lists(sizes, systems))
+    if given is None:
+        return 0
+    for i, b in enumerate(bands):
+        if b.auto:
+            b.size = sizes[given[i]] if i < len(given) else None
+            b.auto = i < len(given)
+    if under and not theirs:
+        reassign_ladder(p, sizes, min((b.strip for b in under), key=p.position_of), systems)
+    return sum(1 for b, size, auto in before if (b.size, b.auto) != (size, auto))
+
+
+def sizes_agreeing(ys: list, fixed: dict, first: int, end: int, lists: list) -> Optional[list]:
+    """Which size (by index) each band at ys gets, top to bottom, when the bands in fixed have the ones given there and all lie in
+    first..<end. Fewer than ys when the sizes run out at the bottom. None when no order-keeping choice agrees with fixed."""
+    last = max(fixed, default=None)
+    if last is None or last >= len(ys) or first >= end:
+        return None
+    n = min(len(ys), last + 1 + max(0, end - 1 - fixed[last]))   # the bands under the last fixed one that still have a size to take
+    skips = 1 if n > 16 else 3
+    best: Optional[tuple] = None
+    tried = 0
+    given: list = []
+
+    def place(i: int, left: int) -> None:
+        nonlocal best, tried
+        if tried >= 50_000:   # a very long list of one's own
+            return
+        if i == n:
+            tried += 1
+            # the bands may follow the sizes of another gel or buffer (lists), so each choice is judged by the list it fits best
+            rough = min((ladder_roughness(ys[:n], [l[k] for k in given]) for l in lists), default=math.inf)
+            cost = (n * math.log(rough + 0.01) if math.isfinite(rough) else 0.0) + 3 * (skips - left)
+            if best is None or cost < best[0]:
+                best = (cost, list(given))
+            return
+        low = first if i == 0 else given[-1] + 1
+        high = min(end - (n - i), end if i == 0 else low + left)
+        for k in range(low, high + 1) if i not in fixed else ((fixed[i],) if low <= fixed[i] <= high else ()):
+            given.append(k)
+            place(i + 1, left if i == 0 else left - (k - low))
+            given.pop()
+
+    place(0, skips)
+    return best[1] if best is not None else None
+
+
+def place_group(p: GelProject, text: str, first: int, last: int) -> tuple[int, int]:
+    """Puts a group label over lanes first to last in the row where it belongs, and says where it went (row, group). Wider groups
+    stand over narrower ones, so the row is above every group these lanes hold and below every group that holds them. Among the rows
+    with room there, the one whose groups are about as wide is taken (an empty group row before any other); without one a new row is
+    made. The figure's own sizes for single labels stay with their labels."""
+    new = LabelGroup(text, list(range(first, last + 1)))
+
+    def over(g) -> bool:
+        return g.first <= last and g.last >= first
+
+    def holds(g) -> bool:
+        return g.first <= first and g.last >= last and g.last - g.first > last - first
+
+    # the row it has to be above, and the row it has to be below
+    under = max((i for i, r in enumerate(p.rows) if r.type == "lanes" or any(over(g) and not holds(g) for g in r.groups)), default=-1)
+    above = next((i for i, r in enumerate(p.rows) if i > under and r.type == "groups" and any(holds(g) for g in r.groups)), len(p.rows))
+    best = None
+    for i in range(under + 1, above):
+        r = p.rows[i]
+        if r.type != "groups" or any(over(g) for g in r.groups):
+            continue
+        widths = sorted(g.last - g.first + 1 for g in r.groups)
+        unlike = abs(math.log((last - first + 1) / widths[len(widths) // 2])) if widths else -1.0
+        if best is None or unlike < best[1]:
+            best = (i, unlike)
+    if best is not None:
+        p.rows[best[0]].groups.append(new)
+        return best[0], len(p.rows[best[0]].groups) - 1
+    p.rows.insert(above, LabelRow(type="groups", groups=[new]))
+    sizes = {}
+    for key, v in p.style.text_sizes.items():   # keyed by row: the rows above the new one moved up by one
+        parts = key.split(".")
+        if len(parts) >= 2 and parts[0] in ("lane", "group", "rowname") and parts[1].isdigit() and int(parts[1]) >= above:
+            parts[1] = str(int(parts[1]) + 1)
+        sizes[".".join(parts)] = v
+    p.style.text_sizes = sizes
+    return above, 0
+
+
 def _ladder_ticks(p: GelProject, strip: Optional[int]) -> list:
     """The ticks that count in the ladder gel strip is part of: shown in the figure and not marked as no ladder band."""
     group = p.ladder_group_of(strip)
@@ -1367,6 +1480,20 @@ def measure(rect: PixelRect, w, bands_dark: bool, settings) -> Measured:
         ring = levels(ys, xs)[keep]
         if ring.size:
             bg = float(np.median(ring))   # the mean of the two middle values when there is an even number
+    elif settings.background == "above_below":
+        def strip(top: int, bottom: int) -> Optional[float]:
+            """A strip's mean over the box's columns, each column by its median, so a speck of dust doesn't count."""
+            if top >= bottom:
+                return None
+            rows, columns = slice(top, bottom), slice(x0, x1)
+            v = np.where(w.padding[rows, columns], np.nan, levels(rows, columns))
+            v = v[:, ~np.isnan(v).all(axis=0)]
+            return float(np.cumsum(np.nanmedian(v, axis=0))[-1]) / v.shape[1] if v.shape[1] else None
+
+        # a box at the gel's edge has one of them only
+        sides = [s for s in (strip(max(0, y0 - settings.border), y0), strip(y1, min(H, y1 + settings.border))) if s is not None]
+        if sides:
+            bg = sum(sides) / len(sides)
     ys, xs = slice(y0, y1), slice(x0, x1)
     inner = levels(ys, xs)[~w.padding[ys, xs]]
     n = int(inner.size)

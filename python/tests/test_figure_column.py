@@ -100,7 +100,7 @@ def test_add_duplicate_rename_move_and_delete_are_undo_steps(app, tmp_path):
     (tmp_path / "P1 scan.png").write_bytes(scan(5, 260))
     assert ws.add_figure_from(tmp_path / "P1 scan.png") == 2
     assert ws.undo.undoText() == "Add Figure" and (ws.current_figure, ws.figure_count, ws.shows_figures) == (2, 2, True)
-    assert ws.project.image == "P1 scan.png" and names(ws) == ["one", "P1 scan"] and ws.tool == "lanes"
+    assert ws.project.image == "P1 scan.png" and names(ws) == ["one", "P1 scan"] and (ws.tool, ws.inspector_tab) == ("select", "figure")
     ws.duplicate_figure()
     assert ws.undo.undoText() == "Duplicate Figure" and ws.current_figure == 3 and ws.figure_name(3) == "P1 scan copy"
     assert len(ws.figures.images) == 3   # the copy uses the same file

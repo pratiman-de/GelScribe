@@ -54,8 +54,9 @@ usage:
                 [--clear-boxes]   take every box out first
                 [--loading-control NAME|none]   the boxes with this name are the loading control: --measurements then also gives each
                                       other box's signal divided by the control in its lane
-                [--box-background border|none] [--box-border PX]   what is taken off each pixel: the median of a border
-                                      PX wide around the box (3 by default), or nothing
+                [--box-background border|above-below|none] [--box-border PX]   what is taken off each pixel: the median of a border
+                                      PX wide around the box (3 by default), the average of the PX rows right above and
+                                      below it (for a smeared lane), or nothing
                 [--measurements OUT.csv|-]   write the measured boxes as CSV (- prints them): lane, sample (what the
                                       lane's labels say), area, mean, background and signal = Σ (pixel − background) toward
                                       the band, in the image file's own values.
@@ -765,9 +766,9 @@ def cmd_edit(a: Args) -> int:
                  for t in box_texts]
     box_background = None
     if box_background_text is not None:
-        if box_background_text not in BOX_BACKGROUNDS:
-            raise CommandError("--box-background wants border or none")
-        box_background = box_background_text
+        box_background = "above_below" if box_background_text == "above-below" else box_background_text
+        if box_background not in BOX_BACKGROUNDS:
+            raise CommandError("--box-background wants border, above-below or none")
     box_border = None
     if box_border_text is not None:
         box_border = whole(box_border_text, "--box-border wants a width in pixels, 1 to 20")

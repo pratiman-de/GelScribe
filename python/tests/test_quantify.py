@@ -10,7 +10,7 @@ from PIL import Image
 
 from gelscribe import cli
 from gelscribe.core import ops
-from gelscribe.core.image import SourceImage, WorkingImage
+from gelscribe.core.image import SourceImage, WorkingImage, initial_display
 from gelscribe.core.model import BandBox, GelProject, GelStrip, Measurements, PixelRect
 
 HEADER = "name,gel,lane,sample,x0,y0,x1,y1,area_px,mean,background,signal,saturated_px,background_method"
@@ -54,6 +54,46 @@ def test_the_signal_is_the_sum_over_the_box_of_value_minus_the_border_median():
     none = ops.measure(rect(60, 40, 100, 50), w, True, Measurements(background="none"))
     assert none.background is None
     assert abs(none.signal - 400 * 175) < 1
+
+
+def test_above_and_below_reads_a_smeared_lane_right():
+    # light bands: the gel at 40, a lane (columns 60 to 100) whose smear is at 70 above the band and 60 below it, the band at 165
+    p, w = working([(60, 10, 100, 45, 70), (60, 45, 100, 110, 60), (60, 40, 100, 50, 165)], bands_dark=False)
+    s = Measurements(background="above_below")
+    box = rect(55, 40, 105, 50)   # a little wider than the lane, as boxes are
+    m = ops.measure(box, w, False, s)
+    assert abs(m.signal - 400 * (165 - 65)) < 1
+    assert abs(m.background - (40 * 65 + 10 * 40) / 50) < 0.01
+    # a border all the way round a narrow lane is mostly the clean gel beside it, so the smear counts as band
+    narrow = working([(80, 10, 90, 110, 60), (80, 40, 90, 70, 165)], bands_dark=False)[1]
+    high, real = rect(78, 40, 92, 70), 300 * (165 - 60)
+    assert abs(ops.measure(high, narrow, False, s).signal - real) < 1
+    assert abs(ops.measure(high, narrow, False, p.measure).signal - (real + 300 * 20)) < 1
+    assert s.method == "mean of 3 px above and below"
+    # at the top edge there is only the strip below; a box as high as the gel has none
+    top = working([(60, 0, 100, 10, 165)], bands_dark=False)[1]
+    assert abs(ops.measure(rect(60, 0, 100, 10), top, False, s).signal - 400 * 125) < 1
+    assert ops.measure(rect(60, 0, 100, 120), top, False, s).background is None
+    # one bright speck in the strip changes nothing
+    speck = working([(60, 40, 100, 50, 165), (70, 38, 71, 39, 255)], bands_dark=False)[1]
+    assert abs(ops.measure(rect(60, 40, 100, 50), speck, False, s).signal - 400 * 125) < 1
+    # it is kept in the project
+    s.boxes = [BandBox(box)]
+    assert Measurements.from_json(json.loads(json.dumps(s.to_json()))) == s
+
+
+def test_a_16_bit_scan_starts_with_its_bands_the_way_round_they_are():
+    def bands_dark(background, band):
+        a = np.full((60, 80), background, np.uint16)
+        a[20:40, 10:70] = band
+        out = io.BytesIO()
+        Image.fromarray(a).save(out, format="PNG")
+        p = GelProject(image="gel.png")
+        return initial_display(WorkingImage(SourceImage(out.getvalue()), p)).bands_dark
+    assert bands_dark(50000, 9000) is True
+    assert bands_dark(9000, 50000) is False
+    assert bands_dark(700, 9000) is False
+    assert bands_dark(20000, 20000) is True   # one gray says nothing
 
 
 def test_bright_bands_and_saturation_and_the_edges():
@@ -216,7 +256,7 @@ def test_the_command_line_refuses_what_is_not_a_box(made, capsys):
     code, _, err = run(capsys, "edit", made, "--measure", "5")
     assert code == 1 and "--measure wants a point X,Y, with a name if you like: --measure 640,412:P1" in err
     code, _, err = run(capsys, "edit", made, "--box-background", "median")
-    assert code == 1 and "--box-background wants border or none" in err
+    assert code == 1 and "--box-background wants border, above-below or none" in err
     code, _, err = run(capsys, "edit", made, "--box-border", "21")
     assert code == 1 and "--box-border wants a width in pixels, 1 to 20" in err
     assert (made / "project.json").read_bytes() == before

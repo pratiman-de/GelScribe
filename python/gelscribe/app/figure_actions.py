@@ -275,8 +275,8 @@ class FigureActions:
         n = figures.add_figure(new_scans.adjusted(pkg, 0, self.settings) if as_new else pkg, name)
         uid = _new_id()
         self.shows_figures = True
-        if as_new:
-            self.tool = "lanes"
+        ready = bool(pkg.project.lanes.dividers)   # an image without lanes is made ready first
+        self.tool, self.inspector_tab = ("lanes", "labels") if ready else ("select", "figure")
         self._push_figures(step, figures, [*self.figure_ids, uid], uid, self.figure_ids[self._current])
         self._note_images()
         return n

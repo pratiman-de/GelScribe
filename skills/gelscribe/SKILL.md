@@ -119,7 +119,8 @@ From GelScribe 1.0.0. Only when the user asks for numbers; never add boxes to a 
 - `--measurements out.csv` writes one row per box (`-` prints the table): lane, sample (what the lane's labels say, as
   "10 µM, L"), area, mean, background, signal and saturated pixels, in the image file's own values. Signal is the sum
   over the box of pixel minus background toward the band; background is the median of a 3 px border (`--box-border PX`,
-  or `--box-background none`).
+  or `--box-background none`). From GelScribe 1.0.1, `--box-background above-below` takes the average right above and
+  below the box instead, for bands in a smeared lane; say so when you use it, and don't mix methods in one comparison.
 - `--loading-control NAME` marks the boxes with that name as the loading control; `--measurements` then adds
   `loading_control`, `loading_signal` and `normalized` (signal over the control in the same lane). Give every control
   box the same name, one a lane. `--loading-control none` takes it off. Only when the user asks to normalize.

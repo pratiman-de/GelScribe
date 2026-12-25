@@ -50,7 +50,7 @@ struct KeyCombo: Codable, Hashable {
 }
 
 enum ShortcutID: String, CaseIterable, Identifiable {
-    case toolSelect, toolLanes, toolLadder, toolNames, toolMeasure, toolCrop, toolStraighten, toolPan
+    case toolSelect, toolStraighten, toolCrop, toolLanes, toolLadder, toolNames, toolMeasure, toolPan
     case exportPDF, exportTIFF, exportPNG, exportSVG, copyFigure
     case newGelWithLabels, copyLabels, pasteLabels, pasteLabelsAndPositions
     case biggerText, smallerText

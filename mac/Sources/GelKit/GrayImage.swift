@@ -522,6 +522,15 @@ extension DisplaySettings {
             let range = w.gelStats(crop: PixelRect(x0: 0, y0: 0, x1: Double(w.width), y1: Double(w.height))).range
             if range.upperBound > range.lowerBound { d.black = range.lowerBound; d.white = range.upperBound }
         }
+        // Any other 16-bit scan: light bands when the background, which is most of the picture, is clearly near its dark end. In
+        // between it stays dark on light, as most stained gels and films are.
+        if w.source.bitsPerComponent > 8, !w.source.countsFromFloat {
+            let stats = w.gelStats(crop: PixelRect(x0: 0, y0: 0, x1: Double(w.width), y1: Double(w.height))), auto = stats.auto
+            let middle = Double(w.analysis.percentile(50))
+            if stats.counts.count > 1 {   // (a picture of one gray says nothing)
+                d.bandsDark = middle - auto.lowerBound >= 0.42 * (auto.upperBound - auto.lowerBound)
+            }
+        }
         return d
     }
 }

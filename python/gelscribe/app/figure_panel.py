@@ -13,7 +13,7 @@ from ..core import links
 from ..core.model import GelProject, format_size, parse_separator, separator_rgb
 from ..core.overlay import note as overlay_note
 from . import icons, theme
-from .editors import FitDoubleSpinBox, button, differs, fit_width, label
+from .editors import FitDoubleSpinBox, HelpButton, button, differs, fit_width, label
 from .inspector import DragSlider, Histogram, Panel, Segmented, clear_layout, hrow, narrow
 from .workspace import CONTRAST_CHANNELS, Workspace
 
@@ -49,44 +49,6 @@ def open_cards(settings) -> set:
     """The cards the user left open; at first only Brightness & Contrast."""
     v = settings.value(CARDS_KEY)
     return {"contrast"} if v is None else set(str(v).split(",")) & set(CARD_TITLES)
-
-
-class HelpPopup(QFrame):
-    """What a "?" shows: a paragraph for each entry."""
-
-    def __init__(self, about: str, text: list, parent: QWidget):
-        super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setObjectName("help")
-        v = QVBoxLayout(self)
-        v.setContentsMargins(14, 12, 14, 12)
-        v.setSpacing(8)
-        head = QLabel(about)
-        head.setStyleSheet("font-weight: 700;")
-        for w in (head, *(QLabel(t) for t in text)):
-            w.setTextFormat(Qt.TextFormat.PlainText)
-            w.setWordWrap(True)
-            w.setFixedWidth(270)
-            v.addWidget(w)
-
-
-class HelpButton(QWidget):
-    def __init__(self, about: str):
-        super().__init__()
-        self.about, self.text = about, []
-        r = QHBoxLayout(self)
-        r.setContentsMargins(0, 0, 0, 0)
-        self.b = button("?", self._show, "help", f"About {about}")
-        self.b.setFixedSize(18, 18)
-        self.b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        r.addWidget(self.b)
-
-    def _show(self):
-        p = HelpPopup(self.about, self.text, self)
-        p.adjustSize()
-        at = self.mapToGlobal(QPoint(self.width() - p.width(), self.height() + 4))
-        p.move(at)
-        p.show()
 
 
 class Group(QWidget):
@@ -879,8 +841,13 @@ class FigurePanel(Panel):
         rule = QFrame()
         rule.setObjectName("rule")
         rule.setFixedHeight(1)
+        self.suggest = button("Suggest Angle", ws.suggest_angle, tip="Measures how far the bands are from level. Nothing turns until you apply it.")
+        self.guess_turn, self.guess_note = QLabel(), label("", "caption")
+        self.guess_turn.setStyleSheet("font-weight: 600;")
+        self.guess_apply = button("Apply", ws.apply_suggested_angle, tip="Turns the image by the suggested angle")
+        self.guess_row = hrow(self.guess_turn, self.guess_note, self.guess_apply, grow=1)
         c.add(hrow(button("Straighten…", lambda: ws.set_tool("straighten"), tip="Drag along a band row or a lane edge; the image turns to level it"),
-                   "stretch", self.reset_rot),
+                   self.suggest, "stretch", self.reset_rot), self.guess_row,
               hrow(QLabel("Angle"), "stretch", self.angle), self.angle_slider, self.rot_caption, self.link_note, turn,
               hrow(self.flip_buttons[True], self.flip_buttons[False], "stretch"), rule)
         self.fill = Segmented([("background", "Match gel"), ("white", "White"), ("custom", "Custom")])
@@ -934,7 +901,7 @@ class FigurePanel(Panel):
 
     def _font_card(self):
         ws = self.ws
-        c = self._card("font", ["Sizes are in the Lanes and labels tab and under the text size button in the row of tools."])
+        c = self._card("font", ["Sizes are in the Lanes tab, under Text size. The text size button in the row of tools goes there."])
         self.font = narrow(QComboBox())
         self._families = set(QFontDatabase.families())
         self.font.addItems([f for f in self.FONTS if f in self._families])
@@ -1136,6 +1103,13 @@ class FigurePanel(Panel):
         self.angle_slider.setEnabled(not strict)
         self.reset_rot.setEnabled(not strict and ws.active_rotation != 0)
         self.rot_caption.setVisible(strict)
+        guess = ws.angle_guess
+        self.guess_row.setVisible(guess is not None)
+        if guess is not None:
+            self.guess_turn.setText("" if guess.turn is None else f"{guess.turn:+.1f}°")
+            self.guess_note.setText(guess.note)
+            for w in (self.guess_turn, self.guess_apply):
+                w.setVisible(guess.turn is not None)
         self.link_note.setText(ws.link_note or "")
         self.link_note.setVisible(bool(ws.link_note))
         for left_right, b in self.flip_buttons.items():
@@ -1151,6 +1125,7 @@ class FigurePanel(Panel):
         self.cards["rotate"].say(rotation_summary(ws), ws.link_note)
         self.cards["rotate"].set_help([
             "Straighten: drag along a band row or a lane edge, and the image turns to level it. A positive angle turns counter-clockwise.",
+            "Suggest Angle measures the lean of the bands inside the crop, and turns nothing until you press Apply.",
             "The angle is off while this gel keeps its original pixels, because rotating resamples it. Straighten asks before turning that off.",
             "Turn and Flip only move pixels, so they always work. A quarter turn starts this gel's crop, ticks and names over; with half a turn "
             "or a flip they go with the image.",

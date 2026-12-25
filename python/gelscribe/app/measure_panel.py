@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFrame, QHB
 from ..core import ops
 from . import dialogs, keys, theme
 from .editors import button, label
-from .inspector import Panel, Segmented, clear_layout, hrow, section, set_idle
+from .inspector import Panel, Segmented, clear_layout, hrow, section, section_help, set_idle
 from .measure import whole
 from .workspace import Workspace
 
@@ -119,22 +119,27 @@ class BoxRow(QFrame):
 class MeasurePanel(Panel):
     def __init__(self, ws: Workspace):
         super().__init__(ws)
-        self.add(section("Measure"))
+        self.add(section_help("Measure",
+                              "Click a band to box it, or drag to draw a box. The signal is the sum over the box of each pixel minus the background.",
+                              "A dashed box is a proposal. Check it on the gel, then confirm it."))
         self.hint = QLabel("Click a band, or drag a box around it")
         self.hint.setStyleSheet(f"color: {theme.ACCENT}; font-weight: 600;")
         self.hint.setWordWrap(True)
         self.add(self.hint)
         self.switch = button("Measure Bands", lambda: ws.set_tool("measure"), "primary")
         self.add(hrow(self.switch, "stretch"))
-        self.add(label("Click a band to box it, or drag to draw a box. The number is the sum inside the box of each pixel minus "
-                       "the background.", "caption"))
         self.note = label("", "warn")
         self.add(self.note)
         self.gap()
 
-        self.add(section("Background"))
-        self.background = Segmented([("border", "Median of border"), ("none", "None")])
-        self.background.setToolTip("What is taken off every pixel in a box: the median of a thin border around the box, or nothing.")
+        self.add(section_help("Background", "What is taken off every pixel in a box.",
+                              "Border: the median of a thin border all the way round the box. Right for most bands.",
+                              "Above and below: the average right above and right below the box. For a band in a smeared lane, where the border also "
+                              "sees the clean gel beside the lane.",
+                              "None: nothing is taken off."))
+        self.background = Segmented([("border", "Border"), ("above_below", "Above and below"), ("none", "None")])
+        self.background.setToolTip("What is taken off every pixel in a box: the median of a thin border around the box, the average right above and "
+                                   "below it (for smeared lanes), or nothing.")
         self.background.chosen.connect(ws.set_box_background)
         self.add(self.background)
         self.border_title = label("Border width", "caption")
@@ -250,7 +255,7 @@ class MeasurePanel(Panel):
         self.note.setVisible(bool(ws.measure_note))
 
         self.background.set(p.measure.background)
-        self.border_row.setVisible(p.measure.background == "border")
+        self.border_row.setVisible(p.measure.background != "none")
         if self.border.value() != p.measure.border and not self.border.hasFocus():
             self.border.blockSignals(True)
             self.border.setValue(p.measure.border)

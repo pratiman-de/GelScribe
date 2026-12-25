@@ -13,7 +13,7 @@ SAMPLE = json.dumps({"tag_name": "v99.3", "html_url": "https://github.com/pratim
 
 
 def test_the_version():
-    assert __version__ == "1.0.0"
+    assert __version__ == "1.0.1"
 
 
 def test_version_order():

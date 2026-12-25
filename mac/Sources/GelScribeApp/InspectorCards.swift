@@ -109,12 +109,12 @@ struct InspectorCard<Content: View>: View {
                     if !open {
                         if let problem {
                             Label { Text(verbatim: problem) } icon: { Image(systemName: "exclamationmark.triangle.fill") }
-                                .font(.caption).foregroundStyle(.orange)
+                                .font(.note).foregroundStyle(.orange)
                         }
                         if let note {
-                            Text(verbatim: note).font(.caption).foregroundStyle(.secondary)
+                            Text(verbatim: note).font(.note).foregroundStyle(.secondary)
                         } else if !summary.isEmpty {
-                            Text(verbatim: summary).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            Text(verbatim: summary).font(.note.monospacedDigit()).foregroundStyle(.secondary)
                                 .lineLimit(1).truncationMode(.tail)
                         }
                     }

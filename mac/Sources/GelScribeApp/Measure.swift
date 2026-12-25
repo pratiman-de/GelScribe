@@ -533,7 +533,9 @@ struct MeasurePanel: View {
         // the sample beside the lane number takes its room from the name's column; without samples the columns are as they were
         let laneWidth: CGFloat? = samples.values.allSatisfy(\.isEmpty) ? nil : base == nil && !loading ? 80 : 48
 
-        PanelSection(title: "Measure") {
+        PanelSection(title: "Measure", help: [
+            "Click a band to box it, or drag to draw a box. The signal is the sum over the box of each pixel minus the background.",
+            "A dashed box is a proposal. Check it on the gel, then confirm it."]) {
             if ws.tool == .measure {
                 Label("Click a band, or drag a box around it", systemImage: "hand.point.up.left")
                     .font(.callout.weight(.medium)).foregroundStyle(Color.accentColor)
@@ -544,10 +546,8 @@ struct MeasurePanel: View {
                 .buttonStyle(PrimaryButtonStyle())
                 .help("Switches to the Measure tool (\(ShortcutStore.shared.toolKey(.measure)))")
             }
-            Text("Click a band to box it, or drag to draw a box. The number is the sum inside the box of each pixel minus the background.")
-                .font(.caption).foregroundStyle(.secondary)
             if let note = ws.measureNote {
-                Text(note).font(.caption).foregroundStyle(.orange)
+                Text(note).font(.note).foregroundStyle(.orange)
             }
             if #available(macOS 27, *) {
                 Toggle("Outline with Apple's model", isOn: $usesAppleModel)
@@ -556,28 +556,33 @@ struct MeasurePanel: View {
                 if usesAppleModel, model.missing {
                     HStack {
                         Text(model.downloading ? "Downloading Apple's model…" : "Apple's model isn't on this Mac yet.")
-                            .font(.caption).foregroundStyle(.orange)
+                            .font(.note).foregroundStyle(.orange)
                         Spacer()
                         Button("Download (55 MB)") { model.download() }
                             .controlSize(.small)
                             .disabled(model.downloading)
                     }
                     if let why = model.downloadProblem {
-                        Text(why).font(.caption).foregroundStyle(.orange)
+                        Text(why).font(.note).foregroundStyle(.orange)
                     }
                 }
             }
         }
 
-        PanelSection(title: "Background") {
+        PanelSection(title: "Background", help: [
+            "What is taken off every pixel in a box.",
+            "Border: the median of a thin border all the way round the box. Right for most bands.",
+            "Above and below: the average right above and right below the box. For a band in a smeared lane, where the border also sees the clean gel beside the lane.",
+            "None: nothing is taken off."]) {
             Picker("Background", selection: Binding(get: { p.measure.background }, set: { ws.setBoxBackground($0) })) {
-                Text("Median of border").tag(BoxBackground.border)
+                Text("Border").tag(BoxBackground.border)
+                Text("Above and below").tag(BoxBackground.aboveBelow)
                 Text("None").tag(BoxBackground.none)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .help("What is taken off every pixel in a box: the median of a thin border around the box, or nothing.")
-            if p.measure.background == .border {
+            .help("What is taken off every pixel in a box: the median of a thin border around the box, the average right above and below it (for smeared lanes), or nothing.")
+            if p.measure.background != .none {
                 HStack {
                     Text("Border width").font(.callout).foregroundStyle(.secondary)
                     Spacer()
@@ -590,7 +595,7 @@ struct MeasurePanel: View {
 
         PanelSection(title: "Bands") {
             if boxes.isEmpty {
-                Text("No boxes yet.").font(.caption).foregroundStyle(.secondary)
+                Text("No boxes yet.").font(.note).foregroundStyle(.secondary)
             } else {
                 HStack(spacing: 5) {
                     Text("#").frame(width: 20)
@@ -642,7 +647,7 @@ struct MeasurePanel: View {
                 if boxes.contains(where: { $0.source != nil }) {
                     HStack {
                         Label("Dashed boxes are proposals. Check each on the gel, then confirm.", systemImage: "questionmark.circle")
-                            .font(.caption).foregroundStyle(Color.guess)
+                            .font(.note).foregroundStyle(Color.guess)
                         Spacer()
                         Button("Confirm all") { ws.confirmBoxes() }.controlSize(.small)
                     }
@@ -658,7 +663,7 @@ struct MeasurePanel: View {
             .controlSize(.small)
             .disabled(boxes.isEmpty)
             ForEach(ws.measureWarnings, id: \.self) { w in
-                Label(w, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                Label(w, systemImage: "exclamationmark.triangle").font(.note).foregroundStyle(.orange)
             }
         }
         .onChange(of: boxes.map(\.id)) { _, ids in

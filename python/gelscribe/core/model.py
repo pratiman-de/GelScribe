@@ -1253,7 +1253,7 @@ class OverlaySource:
 # ---------------------------------------------------------------------------------------------------- measuring
 
 
-BOX_BACKGROUNDS = ("border", "none")
+BOX_BACKGROUNDS = ("border", "above_below", "none")
 
 
 def _is_sane_box(r: PixelRect) -> bool:
@@ -1307,7 +1307,8 @@ class BandBox:
 class Measurements:
     """The project's band boxes and how they are measured (JSON "measurements", left out while it is the default)."""
     boxes: list[BandBox] = field(default_factory=list)
-    #: "border" (the median of a ring `border` pixels wide around the box) or "none"
+    #: "border" (the median of a ring `border` pixels wide around the box), "above_below" (the mean of the strips that many pixels
+    #: high right above and right below it: for a lane with a smear, where a ring also sees the clean gaps beside the lane) or "none"
     background: str = "border"
     #: border width in pixels, 1 to 20
     border: int = 3
@@ -1319,7 +1320,9 @@ class Measurements:
     @property
     def method(self) -> str:
         """What the numbers were taken off, for the CSV."""
-        return f"median of a {self.border} px border" if self.background == "border" else "none"
+        if self.background == "border":
+            return f"median of a {self.border} px border"
+        return f"mean of {self.border} px above and below" if self.background == "above_below" else "none"
 
     def to_json(self):
         return {"boxes": [b.to_json() for b in self.boxes], "background": self.background, "border": self.border}

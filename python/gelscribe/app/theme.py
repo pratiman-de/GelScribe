@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QApplication, QStyleFactory
 ACCENT = "#3d7bf6"
 
 DARK = dict(
-    window="#1b1b1d", text="#ececee", dim="#9a9aa0", placeholder="#77777d", disabled="#6b6b70",
+    window="#1b1b1d", text="#ececee", dim="#b4b4ba", placeholder="#8e8e95", disabled="#75757b",
     field="#1f1f22", field_border="#3c3c41", panel="#2a2a2d", line="#343438", separator="#3a3a3e",
     menubar="#232326", menu="#2a2a2d", status="#202023", tooltip="#2f2f33", tooltip_border="#45454a",
     button="#38383d", button_hover="#434348", button_pressed="#4d4d53", button_disabled="#2e2e32",
@@ -18,7 +18,7 @@ DARK = dict(
     drop_border="#48484d",
 )
 LIGHT = dict(   # mid-gray canvas, white panels, dark text: the page and panels stand clear of the backdrop
-    window="#e9e9ec", text="#1d1d1f", dim="#5c5c63", placeholder="#8e8e94", disabled="#a6a6ab",
+    window="#e9e9ec", text="#1d1d1f", dim="#4e4e55", placeholder="#8e8e94", disabled="#a6a6ab",
     field="#ffffff", field_border="#c6c6cb", panel="#fbfbfc", line="#d0d0d4", separator="#d6d6da",
     menubar="#f6f6f7", menu="#ffffff", status="#f6f6f7", tooltip="#ffffff", tooltip_border="#c6c6cb",
     button="#e6e6ea", button_hover="#dadade", button_pressed="#cfcfd4", button_disabled="#efeff1",
@@ -80,6 +80,9 @@ QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 2px; }}
 QSlider::handle:horizontal {{ background: {c['handle']}; border: {c['handle_border']}; width: 16px; height: 16px; margin: -6px 0; border-radius: 8px; }}
 QLabel[section="true"] {{ color: {c['dim']}; font-size: 11px; font-weight: 700; letter-spacing: 1px; }}
 QLabel[caption="true"] {{ color: {c['dim']}; font-size: 11px; }}
+QLabel[hint="true"] {{ color: {c['link']}; font-weight: 600; }}
+QPushButton[fold="true"] {{ background: transparent; color: {c['dim']}; font-size: 11px; font-weight: 700; padding: 2px 0; }}
+QPushButton[fold="true"]:hover {{ color: {c['text']}; }}
 QLabel[warn="true"] {{ color: {c['warn']}; font-size: 11px; }}
 QLabel#prov {{ color: {c['dim']}; font-size: 11px; }}
 QLabel#toolname {{ font-weight: 700; color: {c['text']}; padding-left: 8px; }}
@@ -98,9 +101,6 @@ QPushButton#badge[kept="all"] {{ color: {c['ok']}; }}
 QPushButton#badge[kept="some"], QPushButton#badge[kept="none"] {{ color: {c['warn']}; }}
 QLabel[note="warn"] {{ color: {c['warn']}; font-weight: 600; }}
 QLabel[note="done"] {{ color: {c['text']}; font-weight: 600; }}
-QPushButton[tab="true"] {{ background: transparent; padding: 5px 0; border-radius: 8px; }}
-QPushButton[tab="true"]:hover {{ background: {c['button']}; }}
-QPushButton[tab="true"]:checked {{ background: {ACCENT}; }}
 QPushButton[help="true"] {{ background: transparent; border: 1px solid {c['dim']}; border-radius: 9px; padding: 0; font-size: 11px; font-weight: 600; color: {c['dim']}; }}
 QPushButton[help="true"]:hover {{ color: {c['text']}; border-color: {c['text']}; }}
 QFrame#help {{ background: {c['popup']}; border: 1px solid {c['popup_border']}; }}
@@ -117,6 +117,8 @@ QFrame#dropcard[targeted="true"] {{ border: 2px dashed {ACCENT}; }}
 QToolButton {{ background: transparent; border: none; border-radius: 8px; padding: 6px; }}
 QToolButton:hover {{ background: {c['button']}; }}
 QToolButton:checked {{ background: {ACCENT}; }}
+QToolButton[tab="true"] {{ padding: 4px 0; font-size: 10px; font-weight: 600; color: {c['text']}; }}
+QToolButton[tab="true"]:checked {{ color: white; }}
 QTabBar::tab {{ background: transparent; padding: 6px 12px; border-radius: 7px; color: {c['dim']}; }}
 QTabBar::tab:selected {{ background: {c['tab_selected']}; color: {c['text']}; }}
 QScrollBar:vertical {{ background: transparent; width: 10px; margin: 0; }}

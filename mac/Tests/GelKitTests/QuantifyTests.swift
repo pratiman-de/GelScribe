@@ -39,6 +39,51 @@ import Testing
         #expect(abs(none.signal - 400 * 175) < 1)
     }
 
+    @Test func aboveAndBelowReadsASmearedLaneRight() throws {
+        // light bands: the gel at 40, a lane (columns 60 to 100) whose smear is at 70 above the band and 60 below it, the band at 165
+        let (p, w) = try working([(60, 10, 100, 45, 70), (60, 45, 100, 110, 60), (60, 40, 100, 50, 165)], bandsDark: false)
+        var s = Measurements(background: .aboveBelow)
+        let box = rect(55, 40, 105, 50)   // a little wider than the lane, as boxes are
+        let m = GelOps.measure(box, in: w, bandsDark: false, settings: s)
+        #expect(abs(m.signal - 400 * (165 - 65)) < 1)
+        #expect(abs((m.background ?? 0) - (40 * 65 + 10 * 40) / 50.0) < 0.01)
+        // a border all the way round a narrow lane is mostly the clean gel beside it, so the smear counts as band
+        let narrow = try working([(80, 10, 90, 110, 60), (80, 40, 90, 70, 165)], bandsDark: false).1
+        let high = rect(78, 40, 92, 70), real = 300.0 * (165 - 60)
+        #expect(abs(GelOps.measure(high, in: narrow, bandsDark: false, settings: s).signal - real) < 1)
+        #expect(abs(GelOps.measure(high, in: narrow, bandsDark: false, settings: p.measure).signal - (real + 300 * 20)) < 1)
+        #expect(s.method == "mean of 3 px above and below")
+        // at the top edge there is only the strip below; a box as high as the gel has none
+        let top = try working([(60, 0, 100, 10, 165)], bandsDark: false).1
+        #expect(abs(GelOps.measure(rect(60, 0, 100, 10), in: top, bandsDark: false, settings: s).signal - 400 * 125) < 1)
+        #expect(GelOps.measure(rect(60, 0, 100, 120), in: top, bandsDark: false, settings: s).background == nil)
+        // one bright speck in the strip changes nothing
+        let speck = try working([(60, 40, 100, 50, 165), (70, 38, 71, 39, 255)], bandsDark: false).1
+        #expect(abs(GelOps.measure(rect(60, 40, 100, 50), in: speck, bandsDark: false, settings: s).signal - 400 * 125) < 1)
+        // it is kept in the project
+        s.boxes = [BandBox(rect: box)]
+        let back = try JSONDecoder().decode(Measurements.self, from: JSONEncoder().encode(s))
+        #expect(back == s)
+    }
+
+    /// A 16-bit gray scan, `background` with a quarter of it at `band`.
+    func deep(_ background: UInt16, _ band: UInt16) throws -> DisplaySettings {
+        var v = [UInt16](repeating: background, count: 80 * 60)
+        for y in 20..<40 { for x in 10..<70 { v[y * 80 + x] = band } }
+        let img = CGImage(width: 80, height: 60, bitsPerComponent: 16, bitsPerPixel: 16, bytesPerRow: 160, space: CGColorSpace(name: CGColorSpace.genericGrayGamma2_2)!,
+                          bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue | CGBitmapInfo.byteOrder16Little.rawValue),
+                          provider: CGDataProvider(data: v.withUnsafeBytes { Data($0) } as CFData)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+        return try GelPackage.create(imageData: pngData(img), imageName: "deep.png").project.display
+    }
+    @Test func a16BitScanSaysWhichWayRoundItsBandsAre() throws {
+        #expect(try !deep(600, 9000).bandsDark)
+        #expect(try !deep(20000, 60000).bandsDark)
+        #expect(try deep(50000, 9000).bandsDark)
+        #expect(try deep(9000, 600).bandsDark)
+        #expect(try deep(700, 700).bandsDark)   // nothing to go by
+        #expect(try !deep(600, 9000).invert)    // the picture itself is shown as it is
+    }
+
     @Test func brightBandsAndSaturationAndTheEdges() throws {
         let (p, w) = try working([(60, 40, 100, 50, 255), (10, 10, 20, 20, 140)], bandsDark: false)
         let m = GelOps.measure(rect(60, 40, 100, 50), in: w, bandsDark: false, settings: p.measure)

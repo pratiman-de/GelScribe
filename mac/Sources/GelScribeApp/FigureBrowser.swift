@@ -62,7 +62,7 @@ extension Workspace {
         let n = document.addFigure(pkg, undoManager: undoManager)
         refreshCaches()
         showsFigureBrowser = true
-        tool = .lanes
+        chooseTab(pkg.project.lanes.dividers.isEmpty ? .figure : .labels)   // an image without lanes is made ready first
         return n
     }
 

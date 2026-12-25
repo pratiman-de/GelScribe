@@ -14,7 +14,7 @@ struct GelScribeApp: App {
                 .frame(minWidth: 980, minHeight: 640)
         }
         .defaultSize(width: 1440, height: 920)
-        .windowToolbarStyle(.unifiedCompact)
+        .windowToolbarStyle(.unified)   // the compact one leaves its buttons no room
         .commands { AppCommands() }
 
         Settings {
@@ -97,6 +97,16 @@ struct SettingsTabs: View {
             ShortcutsSettings().tabItem { Label("Shortcuts", systemImage: "keyboard") }.tag("shortcuts")
             SettingsView().tabItem { Label("LLM Access", systemImage: "sparkle") }.tag("llm")
         }
+    }
+}
+
+/// The finished figure that comes with the app, for trying things on. Its scan is invented (Tools/make-example-project.sh makes it).
+/// Every use is a new untitled project of its own: the one in the app is only read.
+enum ExampleProject {
+    static let note = "This example is a copy: change anything you like."
+    static func package(at url: URL? = Bundle.main.url(forResource: "Example", withExtension: "gelscribe")) throws -> GelPackage {
+        guard let url else { throw CocoaError(.fileNoSuchFile) }
+        return try GelPackage(fileWrapper: FileWrapper(url: url))
     }
 }
 

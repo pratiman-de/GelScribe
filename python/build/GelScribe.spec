@@ -38,6 +38,7 @@ datas = [
     (str(ROOT / "gelscribe" / "core" / "ladders.json"), "gelscribe/core"),   # core/ladders.py
     (str(ROOT / "gelscribe" / "app" / "resources" / "icon.ico"), RES),        # app/window.py (the window icon)
     (str(ROOT / "gelscribe" / "app" / "resources" / "icon.png"), RES),
+    (str(ROOT / "gelscribe" / "app" / "resources" / "Example.gelscribe"), RES + "/Example.gelscribe"),   # app/example.py
 ]
 
 if WIN:

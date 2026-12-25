@@ -456,7 +456,7 @@ def test_starting_with_several_images_leaves_the_inspector_on_the_gel_with_the_l
     settle()
     ws = w.ws
     assert [s.image for s in ws.project.strips] == ["g1.png", "g2.png"]
-    assert ws.active_strip is None and (ws.tool, ws.inspector_tab) == ("lanes", "labels") and ws.align_note is None
+    assert ws.active_strip is None and (ws.tool, ws.inspector_tab) == ("select", "figure") and ws.align_note is None
     ws.choose_tab("figure")
     settle()
     gels = w.inspector.panels["figure"].gels

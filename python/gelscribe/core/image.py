@@ -823,4 +823,11 @@ def initial_display(w: WorkingImage) -> DisplaySettings:
         lo, hi = w.gel_stats(PixelRect(0, 0, w.width, w.height)).range
         if hi > lo:
             d.black, d.white = lo, hi
+    if w.source.bits > 8 and not w.source.counts_from_float:
+        # Any other 16-bit scan: light bands when the background, which is most of the picture, is clearly near its dark end. In
+        # between it stays dark on light, as most stained gels and films are.
+        stats = w.gel_stats(PixelRect(0, 0, w.width, w.height))
+        lo, hi = stats.auto
+        if len(stats.counts) > 1:   # (a picture of one gray says nothing)
+            d.bands_dark = percentile_65536(w.analysis, 50) - lo >= 0.42 * (hi - lo)
     return d

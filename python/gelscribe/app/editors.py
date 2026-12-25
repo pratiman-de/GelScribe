@@ -143,7 +143,7 @@ def label(text: str, kind: str = "") -> QLabel:
     l = QLabel(text)
     if kind:
         l.setProperty(kind, True)
-    l.setWordWrap(kind in ("caption", "warn"))
+    l.setWordWrap(kind in ("caption", "warn", "hint"))
     return l
 
 
@@ -157,6 +157,44 @@ def button(text: str, on: Optional[Callable] = None, kind: str = "", tip: str = 
         b.setToolTip(tip)
     b.setCursor(Qt.CursorShape.PointingHandCursor)
     return b
+
+
+class HelpPopup(QFrame):
+    """What a "?" shows: a paragraph for each entry."""
+
+    def __init__(self, about: str, text: list, parent: QWidget):
+        super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setObjectName("help")
+        v = QVBoxLayout(self)
+        v.setContentsMargins(14, 12, 14, 12)
+        v.setSpacing(8)
+        head = QLabel(about)
+        head.setStyleSheet("font-weight: 700;")
+        for w in (head, *(QLabel(t) for t in text)):
+            w.setTextFormat(Qt.TextFormat.PlainText)
+            w.setWordWrap(True)
+            w.setFixedWidth(270)
+            v.addWidget(w)
+
+
+class HelpButton(QWidget):
+    def __init__(self, about: str):
+        super().__init__()
+        self.about, self.text = about, []
+        r = QHBoxLayout(self)
+        r.setContentsMargins(0, 0, 0, 0)
+        self.b = button("?", self._show, "help", f"About {about}")
+        self.b.setFixedSize(18, 18)
+        self.b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        r.addWidget(self.b)
+
+    def _show(self):
+        p = HelpPopup(self.about, self.text, self)
+        p.adjustSize()
+        at = self.mapToGlobal(QPoint(self.width() - p.width(), self.height() + 4))
+        p.move(at)
+        p.show()
 
 
 class FlowLayout(QLayout):

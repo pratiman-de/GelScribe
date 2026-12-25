@@ -6,6 +6,7 @@ from typing import Optional
 
 from PySide6.QtCore import QPoint, QPointF, QRectF
 
+from ..core import ops
 from ..core.model import Role
 from .editors import NameEditor, Popup, TextEditor, TickEditor
 
@@ -37,7 +38,7 @@ class LabelEditors:
 
     def _closed(self, ed: Popup) -> None:
         if self.open is ed:
-            self.open = self.place = None
+            self.open = self.place = self.canvas.group_lanes = None
         self.canvas.setFocus()
         self.canvas.update()
 
@@ -113,6 +114,25 @@ class LabelEditors:
         self._show(ed, ("lane", None, lane))
         ed.show_at(at)
 
+    def group(self, first: int, last: int) -> None:
+        """Asks for the text of a group over lanes first to last, which stay marked meanwhile; the group is made when there is one
+        (ops.place_group finds its row)."""
+        ws, r = self.ws, self.canvas.group_rect(first, last)
+        if r is None:
+            return
+
+        def commit(text):
+            if text.strip():
+                ws.edit("Add Group", lambda p: ops.place_group(p, text.strip(), first, last))
+
+        ws.selection = None
+        ed = TextEditor(self.window, f"Group over lanes {first}–{last}", "", ws.project.style.size_for_kind("groupLabel"), "all group labels",
+                        commit, lambda v: ws.set_kind_size(v, "groupLabel"))
+        self._show(ed, None)
+        self.canvas.group_lanes = (first, last)   # (after the editor, which closed any other)
+        ed.show_at(self._below(r))
+        self.canvas.update()
+
     # ------------------------------------------------------------------------------------------------ Tab
 
     def next(self, back: bool = False) -> bool:
@@ -166,16 +186,7 @@ class LabelEditors:
         return [("name", i) for y, i in sorted(r for r in rows if r[0] is not None)]
 
     def lane_columns(self) -> list:
-        """The figure column each lane's label stands over, by lane number; None for a lane that isn't in view (as the layout has it)."""
-        p, g = self.ws.project, self.ws.shown_stack
-        if g.side_by_side:
-            return p.figure_lanes(g)[0]
-        out = []
-        for n in range(1, p.lane_count + 1):
-            slot = p.lane_slot(n)
-            x = p.lanes.centers[slot[1] - 1] if slot is not None and slot[0] is None else None
-            out.append(x if x is not None and g.crop.x0 <= x <= g.crop.x1 else None)
-        return out
+        return self.ws.lane_columns()
 
     def open_place(self, place: tuple) -> None:
         """Opens the editor of place as a click on it would, scrolled into view if it is out of sight."""

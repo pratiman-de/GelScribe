@@ -197,7 +197,7 @@ private func licorRaw(_ top: Int, _ width: Int = 48, _ height: Int = 32) -> Data
 
         step(undo) { #expect(ws.addFigure(from: image) == 2) }
         #expect(undo.undoActionName == "Add Figure" && ws.currentFigure == 2 && ws.figureCount == 2 && ws.showsFigureBrowser)
-        #expect(ws.project.image == "P1 scan.png" && ws.imageWidth == 420 && ws.figureName(2) == "P1 scan" && ws.tool == .lanes)   // named by its title
+        #expect(ws.project.image == "P1 scan.png" && ws.imageWidth == 420 && ws.figureName(2) == "P1 scan" && ws.tool == .select && ws.inspectorTab == .figure)   // named by its title
 
         step(undo) { ws.duplicateFigure() }
         #expect(undo.undoActionName == "Duplicate Figure" && ws.currentFigure == 3 && ws.figureName(3) == "P1 scan copy")

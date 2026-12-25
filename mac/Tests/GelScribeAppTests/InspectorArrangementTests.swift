@@ -229,10 +229,10 @@ private func blot(width: Int = 420, height: Int = 260, seed: Int = 0) -> Data {
         try await Panel.with(b, height: 2200) { p in
             var first = true
             for (n, tab) in InspectorTab.allCases.enumerated() {
-                try await p.rest(on: CGRect(x: 8 + 50 * Double(n), y: 8, width: 46, height: 28), for: tab.title, first: first)
+                try await p.rest(on: CGRect(x: 8 + 50 * Double(n), y: 8, width: 46, height: 42), for: tab.contents, first: first)
                 first = false
-                #expect(p.names.shown?.title == tab.title)
-                #expect(p.names.shown?.frame == CGRect(x: 8 + 50 * Double(n), y: 8, width: 46, height: 28))
+                #expect(p.names.shown?.title == tab.contents)
+                #expect(p.names.shown?.frame == CGRect(x: 8 + 50 * Double(n), y: 8, width: 46, height: 42))
             }
             let all = p.controls
             for tab in InspectorTab.allCases { #expect(all.first { $0.label == tab.title }?.help == "", "the system's own tooltip is there too") }
@@ -258,7 +258,7 @@ private func blot(width: Int = 420, height: Int = 260, seed: Int = 0) -> Data {
         case .line: ["Line between gels", "Thickness", "Match lines"]
         case .contrast: ["Auto", "Invert", "Use in Exports…", "Bands are dark on light"]
         case .crop: ["Edit Crop", "Fit to Lanes"]
-        case .rotate: ["Straighten…", "Turn 0.1° counter-clockwise", "Turn 0.1° clockwise", "Quarter turn counter-clockwise", "180°", "Quarter turn clockwise",
+        case .rotate: ["Straighten…", "Suggest Angle", "Turn 0.1° counter-clockwise", "Turn 0.1° clockwise", "Quarter turn counter-clockwise", "180°", "Quarter turn clockwise",
                        "Flip Horizontally", "Flip Vertically", "Fill", "Also paint the old gray wedges"]
         case .pixels: ["Keep original pixels, Gel 1", "Keep original pixels, Gel 2"]
         case .size: ["85 mm", "180 mm", "Border around the gel"]
@@ -571,7 +571,7 @@ private func blot(width: Int = 420, height: Int = 260, seed: Int = 0) -> Data {
                 for dark in [true, false] {
                     try await Panel.with(b, height: height, dark: dark) { p in
                         if let tab {
-                            try await p.rest(on: CGRect(x: 8 + 50 * Double(tab), y: 8, width: 46, height: 28), for: InspectorTab.allCases[tab].title, first: true)
+                            try await p.rest(on: CGRect(x: 8 + 50 * Double(tab), y: 8, width: 46, height: 42), for: InspectorTab.allCases[tab].contents, first: true)
                             try await settle(p.h, 60)
                         }
                         _ = try p.picture("\(name)-\(state)-\(dark ? "dark" : "light")")
@@ -580,6 +580,10 @@ private func blot(width: Int = 420, height: Int = 260, seed: Int = 0) -> Data {
             }
         }
         try await shot(try Bench(), "one", tab: 0)
+        let leaning = try Bench()
+        leaning.step { leaning.ws.setStrict(false); leaning.ws.setRotation(2) }
+        leaning.ws.suggestAngle()
+        try await shot(leaning, "angle")
         let two = try Bench(gels: 2)
         two.step { two.ws.chooseGel(1); two.ws.autoContrast(); two.ws.setRotation(1.5) }
         try await shot(two, "two", tab: 3)

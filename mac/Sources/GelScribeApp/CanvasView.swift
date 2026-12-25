@@ -131,7 +131,11 @@ final class CanvasNSView: NSView {
         case strip(k: Int?, startShift: Double, startView: CGPoint, pointsPerPx: CGFloat, column: Double, zoomed: CGFloat?)
         /// A band box being drawn, moved or resized (the Measure tool; see Measure.swift).
         case box(BoxDrag)
+        /// Lanes being gone over above the gel, to put a group label over them. `label`: the label the press was on, which a click edits.
+        case group(from: Int, to: Int, label: FigureRole?)
     }
+    /// The lanes the group label being typed will stand over, marked until it is there.
+    private var groupLanes: ClosedRange<Int>?
 
     // palette
     static let laneColor = NSColor(red: 0.35, green: 0.80, blue: 1.00, alpha: 1)
@@ -463,6 +467,20 @@ final class CanvasNSView: NSView {
 
         if tool == .measure { drawBoxes(&pen, ws, gelsOnCanvas(ws)) }
 
+        // the lanes a group label is being put over; before that, the lane under the pointer where a drag would begin
+        var lanes = groupLanes, faint = false
+        if case .group(let a, let b, _)? = drag { lanes = min(a, b)...max(a, b) }
+        if lanes == nil, drag == nil, editor == nil, tool == .lanes || tool == .select, let h = hover, hitText(h, l, m) == nil, let lane = groupStart(h, ws, l, m) {
+            (lanes, faint) = (lane...lane, true)
+        }
+        if let lanes, let r = groupRect(lanes, ws, l, m) {
+            let shape = CGPath(roundedRect: r, cornerWidth: 5, cornerHeight: 5, transform: nil)
+            pen.path(shape, fill: NSColor.controlAccentColor.withAlphaComponent(faint ? 0.1 : 0.2).cgColor)
+            pen.path(shape, stroke: NSColor.controlAccentColor.withAlphaComponent(faint ? 0.45 : 1).cgColor, width: faint ? 1 : 1.5)
+            pen.badge(faint ? "drag across lanes to group them" : lanes.count == 1 ? "lane \(lanes.lowerBound)" : "lanes \(lanes.lowerBound)–\(lanes.upperBound)",
+                      at: CGPoint(x: r.midX, y: r.minY - 11), color: NSColor.controlAccentColor.withAlphaComponent(faint ? 0.75 : 1), textColor: .white)
+        }
+
         // placing the unit label: where it would go
         if ws.placingUnit, let h = hover {
             let left = p.ladder?.side != .right
@@ -788,7 +806,7 @@ final class CanvasNSView: NSView {
                         drag = .divider(id: hit.id, part: hit.part, start: d, startPx: CGPoint(x: q.x, y: q.y))
                     }
                 }
-            } else if editLabel(at: p, ws, l, m) {
+            } else if beginGroup(at: p, ws, l, m) || editLabel(at: p, ws, l, m) {
             } else if inGel, let piece = stack.piece(atFigureX: px.x, y: px.y) {
                 if piece.strip != ws.activeStrip { ws.chooseGel(piece.strip) }
                 let q = piece.toPiece(x: px.x, y: px.y), rows = ws.laneRows
@@ -813,7 +831,7 @@ final class CanvasNSView: NSView {
                 if option { ws.deleteDivider(hit.id); break }
                 ws.selection = .divider(hit.id)
                 drag = .divider(id: hit.id, part: hit.part, start: d, startPx: px)
-            } else if editLabel(at: p, ws, l, m) {
+            } else if beginGroup(at: p, ws, l, m) || editLabel(at: p, ws, l, m) {
             } else if inGel {
                 let id = ws.addDivider(x: px.x.rounded(), y: min(max(px.y, ws.crop.y0), ws.crop.y1).rounded())
                 ws.selection = .divider(id)
@@ -866,6 +884,7 @@ final class CanvasNSView: NSView {
                 ws.selection = .name(id)
                 press = (p, .name(id))
                 drag = .name(id: id)
+            } else if e.clickCount < 2 || hitText(p, l, m) != nil, beginGroup(at: p, ws, l, m) {
             } else if editLabel(at: p, ws, l, m) {
             } else if e.clickCount >= 2, p.y < gel.minY, p.x > gel.minX, p.x < gel.maxX,
                       let lane = laneAt(ws, figureX: px.x) {
@@ -893,6 +912,61 @@ final class CanvasNSView: NSView {
             }
         default: break
         }
+        needsDisplay = true
+    }
+
+    // MARK: groups over lanes
+
+    /// The lane (numbered as the figure's) whose middle is nearest to `p`, of those in view.
+    private func nearestLane(_ p: CGPoint, _ ws: Workspace, _ l: FigureLayout, _ m: Mapping) -> Int? {
+        let x = viewToPx(p, l, m).x
+        return laneColumns(ws).enumerated().compactMap { i, c in c.map { (lane: i + 1, off: abs($0 - x)) } }.min { $0.off < $1.off }?.lane
+    }
+
+    /// The lane where a drag that begins at `p` starts a group: above the gel, on a lane or group label or on nothing. Nil elsewhere.
+    private func groupStart(_ p: CGPoint, _ ws: Workspace, _ l: FigureLayout, _ m: Mapping) -> Int? {
+        let gel = m.view(l.gelRect)
+        guard p.y < gel.minY - 7, p.x >= gel.minX, p.x <= gel.maxX, laneColumns(ws).count(where: { $0 != nil }) > 1,   // (a divider's handle is at the gel's edge)
+              let r = groupRect(1...ws.project.laneCount, ws, l, m), p.y > r.minY - 40 else { return nil }
+        switch hitText(p, l, m)?.role {
+        case nil, .laneLabel?, .groupLabel?: return nearestLane(p, ws, l, m)
+        default: return nil
+        }
+    }
+
+    private func beginGroup(at p: CGPoint, _ ws: Workspace, _ l: FigureLayout, _ m: Mapping) -> Bool {
+        guard let lane = groupStart(p, ws, l, m) else { return false }
+        let label = hitText(p, l, m)?.role
+        ws.selection = label.map { .text($0) }
+        press = label.map { (p, .text($0)) }   // a click edits it, a drag goes over the lanes (mouseUp tells them apart)
+        drag = .group(from: lane, to: lane, label: label)
+        return true
+    }
+
+    /// The room over `lanes`, from the gel up past the labels, in view points.
+    private func groupRect(_ lanes: ClosedRange<Int>, _ ws: Workspace, _ l: FigureLayout, _ m: Mapping) -> CGRect? {
+        let columns = laneColumns(ws)
+        guard lanes.lowerBound >= 1, lanes.upperBound <= columns.count else { return nil }
+        let over = columns[(lanes.lowerBound - 1)..<lanes.upperBound].compactMap { $0 }, all = columns.compactMap { $0 }
+        guard let a = over.first, let b = over.last else { return nil }
+        let gaps = zip(all, all.dropFirst()).map { $1 - $0 }.sorted(), half = (gaps.isEmpty ? l.gelRect.width / l.ptPerPx : gaps[gaps.count / 2]) / 2
+        let gel = m.view(l.gelRect), x0 = max(gel.minX, pxToView(a - half, 0, l, m).x), x1 = min(gel.maxX, pxToView(b + half, 0, l, m).x)
+        let labels = l.texts.filter { Self.row(of: $0.role) != nil }.map { m.view($0.bounds).minY }.min() ?? gel.minY
+        let top = min(labels - 5, gel.minY - 26)
+        return CGRect(x: x0, y: top, width: max(x1 - x0, 1), height: gel.minY - 2 - top)
+    }
+
+    /// Asks for the text of a group over `lanes`; the group is made when there is one (`GelOps.placeGroup` finds its row).
+    private func showGroupEditor(_ lanes: ClosedRange<Int>) {
+        guard let ws = workspace, let l = ws.shownLayout, let r = groupRect(lanes, ws, l, mapping) else { return }
+        ws.selection = nil
+        showLabelEditor(nil, title: "Group over lanes \(lanes.lowerBound)–\(lanes.upperBound)", text: "", step: "Add Group",
+                        size: ws.project.style.size(for: .groupLabel), sizeScope: "all group labels",
+                        at: CGRect(x: r.midX - 10, y: r.minY, width: 20, height: r.height), onSize: { ws.setSize($0, for: .groupLabel) }) { p, text in
+            let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { GelOps.placeGroup(&p, text: text, lanes: lanes) }
+        }
+        groupLanes = lanes   // (after the editor, which closed any other)
         needsDisplay = true
     }
 
@@ -993,6 +1067,9 @@ final class CanvasNSView: NSView {
             drag = .level(start: a, end: mapping.model(p))
         case .box(let d)?:
             drag = .box(boxDragged(d, to: p, ws, gelsOnCanvas(ws)))
+        case .group(let from, _, let label)?:
+            guard press == nil, let l = ws.shownLayout, let lane = nearestLane(p, ws, l, mapping) else { break }
+            drag = .group(from: from, to: lane, label: label)
         case .unit(let y0, let start)?:
             guard press == nil, let l = ws.shownLayout else { break }   // still a click until it moves
             ws.moveUnit(toFigureY: y0 + (p.y - start.y) / (mapping.scale * l.ptPerPx))
@@ -1015,6 +1092,9 @@ final class CanvasNSView: NSView {
         case .level(let a, let b)?: ws.straighten(from: a, to: b)
         case .unit?: ws.endGesture("Move Unit Label")
         case .box(let d)?: boxReleased(d, ws)
+        case .group(let a, let b, let label)?:
+            if a != b { showGroupEditor(min(a, b)...max(a, b)) }
+            else if press == nil, let label { press = (convert(e.locationInWindow, from: nil), .text(label)) }   // a click with a little shake
         case .pan?: updateCursor(at: convert(e.locationInWindow, from: nil))
         case nil: break
         }
@@ -1327,6 +1407,7 @@ final class CanvasNSView: NSView {
 
     private func finish(_ e: OpenEditor, keeping: Bool, confirmed: Bool = false) {
         e.draft.onChange = nil
+        groupLanes = nil
         if keeping { e.take(confirmed) } else { e.drop() }
         (e.told as (any NSEditorRegistration)?)?.objectDidEndEditing?(self)
         workspace?.document.splitUndoHere()
@@ -1537,7 +1618,7 @@ final class CanvasNSView: NSView {
             onDelete: { [weak self] in self?.finishEditor(keeping: false); ws.deleteTick(id) })
         present(view, draft, .tick(id), at: CGRect(x: at.x - 6, y: at.y - 6, width: 12, height: 12), edge: inward ? .maxX : .minX, take: { confirmed in
             guard confirmed || draft.typed, size() != nil || isEmpty() else { return }
-            ws.edit(figure: figure, "Set Band Size") { p in Workspace.setTick(&p, id, size: size()) }
+            ws.edit(figure: figure, "Set Band Size") { p in Workspace.setTick(&p, id, size: size(), sizes: sizes) }
         })
     }
 

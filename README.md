@@ -70,21 +70,28 @@ updates, so download this version by hand once.
 ## Make a figure
 
 `docs/example-blot.png` is a made-up blot you can practice on. The figure at the top of this page was made from it.
+GelScribe has it built in as a finished figure: click Try an Example in an empty window, or choose File › Open Example.
+You get a copy, so change anything you like.
+
+The steps follow the tabs from left to right: Figure, Lanes, Ladder, Names, Measure, Export.
 
 1. **Open the scan.** Drop a PNG, TIFF or JPEG on the window. The Mac app also opens HEIC. Color images stay in color. A
    scanner's raw TIFF that stores its counts as floating-point numbers, as LI-COR Image Studio writes them, opens as the
    16-bit counts it holds, and so does the zip Image Studio exports. Other 32-bit images and CMYK images are not
    supported.
 2. **Straighten and crop**, if the scan needs it. Press R and drag along a row of bands that should be level. Turning
-   the image resamples it, so GelScribe asks before it turns [Keep original pixels](#keep-original-pixels) off. Then
-   press C, drag the edges in and press Return.
+   the image resamples it, so GelScribe asks before it turns [Keep original pixels](#keep-original-pixels) off.
+   Suggest Angle, under Rotate & Flip in the Figure tab, measures the tilt from the bands and proposes an angle.
+   Then press C, drag the edges in and press Return.
 3. **Mark the lanes.** Press L and click once in each gap between lanes. Or click Find Lanes and check the dividers it
    places.
-4. **Label them.** Type the labels into Quick labels in the Lanes and labels tab, for example
+4. **Label them.** Type the labels into Quick labels in the Lanes tab, for example
    `µM: |0{L|P}|10{L|P}|25{L|P}`, or fill in the fields below it one at a time. [Label notation](#label-notation)
-   explains the braces.
+   explains the braces. You can also make a group without them: drag across the lanes above the gel and type the text
+   that goes over them.
 5. **Mark the ladder.** Pick your ladder in the Ladder tab, press K and click its bands from the top. Or click Find
-   Bands there: it ticks every band in the ladder's lane and guesses the sizes, so check each one.
+   Bands there: it ticks every band in the ladder's lane and guesses the sizes, so check each one. When you
+   correct a guess, the guesses around it follow.
 6. **Name bands.** Press N and click a band.
 7. **Export** from the Export tab or the Export menu. PNG and TIFF come out at the gel's own resolution unless you pick
    another in Export › PNG and TIFF Resolution. To start every new project at 300 dpi, say, set it in Settings › General
@@ -111,7 +118,7 @@ which adds a row above the lane labels.
 | `Strain, µM: WT{…}\|KO{…}` | Titles for two rows, top row first. |
 | `Control\nonly` | `\n` starts a second line inside a label. |
 
-You can type the labels before or after placing the lanes, and change them later in the Lanes and labels tab or by
+You can type the labels before or after placing the lanes, and change them later in the Lanes tab or by
 clicking a label on the figure.
 
 Long labels can be turned so they don't run into each other: set Angle under Quick labels, or use the 0°, 45° and 90°
@@ -181,8 +188,11 @@ never appear in the figure or in an export.
 
 The Measure tab lists each box with its signal: the sum, over the box, of how far each pixel is from the background
 toward the band. The background is the median of a 3 pixel border around the box. You can change the width of the border
-or turn the background off. Export CSV… writes the area, mean, background, signal and number of saturated pixels of
-every box, in the image file's own values.
+or turn the background off. For a band in a smeared lane, choose Above and below: it takes the average of the pixels
+right above and right below the box, where the border would also count the clean gel beside the lane. If another band is
+that close, keep the border. GelScribe 1.0.0 doesn't know this setting and uses the border instead, so it shows other
+numbers for such a project. Export CSV… writes the area, mean, background, signal
+and number of saturated pixels of every box, in the image file's own values.
 
 Pick a box under Loading control and every other signal is also shown divided by the control in its lane. The boxes with
 the same name, or in the same row, are taken as the control too. A lane with no control, or with one that has no signal,
@@ -200,9 +210,9 @@ GelScribe doesn't fit lane profiles, separate bands that overlap, or run statist
 
 Tools take a single key:
 
-| V | L | K | N | M | C | R | H |
+| V | R | C | L | K | N | M | H |
 |---|---|---|---|---|---|---|---|
-| Select | Lane Dividers | Ladder Ticks | Band Names | Measure | Crop | Straighten | Pan |
+| Select | Straighten | Crop | Lane Dividers | Ladder Ticks | Band Names | Measure | Pan |
 
 | Command | Mac | Windows, Linux |
 |---|---|---|

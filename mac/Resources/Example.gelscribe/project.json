@@ -1,0 +1,247 @@
+{
+  "annotations": [
+    {
+      "marker": "arrow",
+      "side": "right",
+      "text": "Protein X",
+      "y": 610
+    }
+  ],
+  "crop": [
+    135,
+    185,
+    1697,
+    1075
+  ],
+  "display": {
+    "bands_dark": true,
+    "black": 0.07450980392156863,
+    "gamma": 1,
+    "invert": false,
+    "white": 0.8784313725490196
+  },
+  "fill_mode": "background",
+  "fill_padding": true,
+  "image": "example-blot.png",
+  "image_sha256": "4691cdaa30113624fe9c14cd6a8b32b8c61867680abba55bb0a3a99a6726930d",
+  "ladder": {
+    "bands": [
+      {
+        "size": 140,
+        "y": 293
+      },
+      {
+        "size": 115,
+        "y": 345
+      },
+      {
+        "size": 80,
+        "y": 448
+      },
+      {
+        "size": 70,
+        "y": 485
+      },
+      {
+        "size": 50,
+        "y": 580
+      },
+      {
+        "size": 40,
+        "y": 642
+      },
+      {
+        "size": 30,
+        "y": 722
+      },
+      {
+        "size": 25,
+        "y": 773
+      },
+      {
+        "size": 15,
+        "y": 917
+      },
+      {
+        "size": 10,
+        "y": 1029
+      }
+    ],
+    "lane": 1,
+    "name": "PageRuler Prestained (26616/26617/26618)",
+    "side": "left",
+    "sizes": [
+      140,
+      115,
+      80,
+      70,
+      50,
+      40,
+      30,
+      25,
+      15,
+      10
+    ],
+    "system": "NuPAGE Bis-Tris 4–12%, MES",
+    "unit": "kDa"
+  },
+  "lanes": {
+    "centers": [
+      206.6,
+      335.5,
+      464.4,
+      593.4,
+      722.3,
+      851.2,
+      980.2,
+      1109.1,
+      1238,
+      1367,
+      1495.9,
+      1624.8
+    ],
+    "dividers": [
+      {
+        "dot_y": 310,
+        "x_bottom": 271.05,
+        "x_top": 271.05
+      },
+      {
+        "dot_y": 310,
+        "x_bottom": 399.95,
+        "x_top": 399.95
+      },
+      {
+        "dot_y": 310,
+        "x_bottom": 528.9,
+        "x_top": 528.9
+      },
+      {
+        "dot_y": 310,
+        "x_bottom": 657.8499999999999,
+        "x_top": 657.8499999999999
+      },
+      {
+        "dot_y": 310,
+        "x_bottom": 786.75,
+        "x_top": 786.75
+      },
+      {
+        "dot_y": 310,
+        "x_bottom": 915.7,
+        "x_top": 915.7
+      },
+      {
+        "dot_y": 310,
+        "x_bottom": 1044.65,
+        "x_top": 1044.65
+      },
+      {
+        "dot_y": 310,
+        "x_bottom": 1173.55,
+        "x_top": 1173.55
+      },
+      {
+        "dot_y": 310,
+        "x_bottom": 1302.5,
+        "x_top": 1302.5
+      },
+      {
+        "dot_y": 310,
+        "x_bottom": 1431.45,
+        "x_top": 1431.45
+      },
+      {
+        "dot_y": 310,
+        "x_bottom": 1560.35,
+        "x_top": 1560.35
+      }
+    ],
+    "outer_lanes": true,
+    "width": 110
+  },
+  "rotate_deg": 2.4,
+  "rows": [
+    {
+      "labels": [
+        "",
+        "L",
+        "P",
+        "L",
+        "P",
+        "L",
+        "P",
+        "L",
+        "P",
+        "L",
+        "P",
+        "P"
+      ],
+      "type": "lanes"
+    },
+    {
+      "groups": [
+        {
+          "lanes": [
+            2,
+            3
+          ],
+          "text": "0"
+        },
+        {
+          "lanes": [
+            4,
+            5
+          ],
+          "text": "10"
+        },
+        {
+          "lanes": [
+            6,
+            7
+          ],
+          "text": "25"
+        },
+        {
+          "lanes": [
+            8,
+            9
+          ],
+          "text": "50"
+        },
+        {
+          "lanes": [
+            10,
+            11
+          ],
+          "text": "100"
+        },
+        {
+          "lanes": [
+            12
+          ],
+          "text": "200"
+        }
+      ],
+      "name": "µM",
+      "type": "groups",
+      "underline": true
+    }
+  ],
+  "strict": false,
+  "style": {
+    "border": true,
+    "font": "Arial",
+    "gel_width_in": 3.2,
+    "group_line_inset": 0.12,
+    "label_sep": 1.1,
+    "leader_pt": 3,
+    "line_width_pt": 0.6,
+    "row_gap_pt": 3,
+    "size": 7,
+    "text_sizes": {},
+    "tick_len_pt": 3,
+    "title_size": 8
+  },
+  "title": "Protein X"
+}

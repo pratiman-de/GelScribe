@@ -25,7 +25,7 @@ from .editors import button, label, text_width
 from .export_all import export_all
 from .figure_actions import write_replacing
 from .figure_column import FigureColumn, TopBar
-from .inspector import Inspector
+from .inspector import Inspector, hrow
 from .label_editors import LabelEditors
 from .overlay_dialog import AddOverlayDialog
 from .workspace import TOOL_HINT, TOOL_TITLE, TOOLS, Workspace
@@ -80,7 +80,8 @@ class OneLine(QLabel):
 class DropZone(QWidget):
     """The empty window: drop a gel or blot image, or choose one. More than one stacks them in one figure."""
 
-    def __init__(self, on_images):
+    def __init__(self, on_images, on_example=None):
+        """on_example: "Try an Example", when there is one."""
         super().__init__()
         self.on_images = on_images
         self.setAcceptDrops(True)
@@ -112,6 +113,10 @@ class DropZone(QWidget):
         row.addWidget(b)
         row.addStretch(1)
         v.addLayout(row)
+        if on_example is not None:
+            self.example = button("Try an Example", on_example, "link", "Opens a finished figure made from an invented blot, to look around in and change")
+            self.example.setStyleSheet(f"color: {theme.ACCENT};")
+            v.addWidget(hrow("stretch", self.example, "stretch"))
         self.card = card
         h = QHBoxLayout()
         h.addStretch(1)
@@ -224,7 +229,7 @@ class MainWindow(QMainWindow):
         self.figures = FigureColumn(self, ws)
         h.addWidget(self.figures)
         self.stack = QStackedWidget()
-        self.drop = DropZone(self.adopt_images)
+        self.drop = DropZone(self.adopt_images, self._example)
         self.canvas = Canvas(ws)
         self.editors = LabelEditors(self, self.canvas, ws)
         ws.end_editing = self.end_editing
@@ -248,6 +253,7 @@ class MainWindow(QMainWindow):
         self.canvas.name_editor.connect(self.show_name_editor)
         self.canvas.text_editor.connect(self.show_text_editor)
         self.canvas.lane_editor.connect(self.editors.lane_label)
+        self.canvas.group_editor.connect(self.editors.group)
         self.canvas.zoom_changed.connect(lambda z: self.zoom_label.setText(f"{z}%"))
         ws.changed.connect(self.refresh)
         ws.view_changed.connect(self.refresh)
@@ -332,6 +338,7 @@ class MainWindow(QMainWindow):
         self.ws.set_tab("labels")
         self.ws.inspector_visible = True
         self.ws.view_changed.emit()
+        self.inspector.show_text_sizes()
 
     def _status(self):
         sb = self.statusBar()
@@ -402,6 +409,7 @@ class MainWindow(QMainWindow):
         f.addSeparator()
         act(f, "&Open…", ctl.open_dialog, QKeySequence.StandardKey.Open)
         act(f, "Open Project Folder…", ctl.open_folder_dialog)
+        act(f, "Open Example", ctl.open_example)   # a copy of its own, in an empty window or a new one
         self.recent_menu = f.addMenu("Open Recent")
         f.aboutToShow.connect(self._fill_recent)   # not on every change: it looks at the disk
         self.recent_menu.aboutToShow.connect(self._fill_recent)
@@ -780,6 +788,13 @@ class MainWindow(QMainWindow):
             dialogs.warn(self, f"{images[0].name} could not be opened.\n\n{e}")
             return
         self.tell(failed)
+
+    def _example(self):
+        """Try an Example, in the empty window."""
+        try:
+            self.ws.start_from_example()
+        except Exception as e:
+            dialogs.warn(self, f"The example could not be opened.\n\n{e}")
 
     def tell(self, problems: list[str]):
         """What couldn't be done, in one box."""

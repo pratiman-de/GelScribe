@@ -47,7 +47,7 @@ struct WindowContent: View {
                     }
                 }
             } else {
-                DropZone(onImages: { urls in adopt(urls) }, onPasteFigure: { ws.pasteFigure(from: ws.clipboard) })
+                DropZone(onImages: { urls in adopt(urls) }, onPasteFigure: { ws.pasteFigure(from: ws.clipboard) }, onExample: adoptExample)
             }
         }
         .preferredColorScheme(appearance.colorScheme)
@@ -123,13 +123,20 @@ struct WindowContent: View {
         .onAppear {
             ws.undoManager = undoManager
             ws.fileURL = fileURL
+            if document.isNewExample {   // File › Open Example
+                document.isNewExample = false
+                ws.chooseTab(.figure)
+                ws.say(done: ExampleProject.note)
+            }
             if let url = document.openedFrom {   // a new project from an image file: once, never for one opened from disk
                 document.openedFrom = nil
+                ws.chooseTab(.figure)   // the image first, then what goes on it
                 ws.sayWhatOpened()
                 ws.lookForSecondChannel(of: url)
             }
             if let other = document.zipChannel {   // the same for one made from a LI-COR zip, with the zip's other channel
                 document.zipChannel = nil
+                ws.chooseTab(.figure)
                 ws.lookForSecondChannel(other)
             }
             AppRegistry.shared.register(ws)
@@ -152,6 +159,10 @@ struct WindowContent: View {
 
     /// The first image starts the project; any others are stacked under it as more gels, in order. A LI-COR zip on its own starts
     /// the project from its 700 channel and offers the 800; a zip among other files is refused like any file that isn't an image.
+    private func adoptExample() {
+        do { ws.startFromExample(try ExampleProject.package()) } catch { NSAlert(error: error).runModal() }
+    }
+
     private func adopt(_ urls: [URL]) {
         guard let url = urls.first else { return }
         do {
@@ -160,7 +171,7 @@ struct WindowContent: View {
                 let made = try Workspace.packageFromZip(data, name: url.lastPathComponent, defaults: ws.defaults)
                 document.adopt(package: made.package, undoManager: undoManager)
                 ws.refreshCaches()
-                ws.tool = .lanes
+                ws.chooseTab(.figure)   // the image first, then what goes on it
                 ws.zoomRequest = .fit
                 if let other = made.other { ws.lookForSecondChannel(other) }
                 return
@@ -170,9 +181,9 @@ struct WindowContent: View {
             ws.refreshCaches()
             if urls.count == 1 { ws.sayWhatOpened() } else {
                 ws.addGels(Array(urls.dropFirst()), after: [(url.lastPathComponent, data)])
-                ws.activeStrip = nil   // lanes first, on the gel that has them
+                ws.activeStrip = nil   // the gel that has the lanes first
             }
-            ws.tool = .lanes
+            ws.chooseTab(.figure)
             ws.zoomRequest = .fit
             ws.lookForSecondChannel(of: url)   // a LI-COR scan's other channel, offered once (only while it is the one gel)
         } catch {
@@ -235,14 +246,14 @@ struct StrictBadge: View {
     let action: () -> Void
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 Image(systemName: kept == .all ? "lock.fill" : kept == .some ? "lock.open.fill" : "slider.horizontal.3")
                     .foregroundStyle(kept == .all ? Color.green : Color.orange)
                 Text(kept == .all ? "Original pixels" : kept == .some ? "Mixed" : "Adjusted pixels")
                     .foregroundStyle(.primary)
             }
             .font(.system(size: 12, weight: .medium))
-            .padding(.horizontal, 4)
+            .padding(.horizontal, 8)
         }
         .help(kept == .all ? "Exports carry the original pixels, untouched"
               : kept == .some ? "Some gels keep their original pixels; the others' adjustments go into exports (each gel has its own switch)"
@@ -342,6 +353,7 @@ struct AppCommands: Commands {
             Button("Check for Updates…") { AppUpdates.shared.checkNow() }
         }
         CommandGroup(after: .newItem) {
+            Button("Open Example") { openExample() }   // in a window of its own
             Button("New Gel with These Labels…") { newGelWithLabels() }
                 .keyboardShortcut(keys.shortcut(.newGelWithLabels))
                 .disabled(ws?.imageReady != true)
@@ -459,6 +471,17 @@ struct AppCommands: Commands {
     }
 
     /// Pick the next gel's image; it opens as a new project with this one's labels, titles, names and ladder.
+    private func openExample() {
+        do {
+            let pkg = try ExampleProject.package()
+            newDocument {
+                let d = GelDocument(package: pkg)
+                d.isNewExample = true
+                return d
+            }
+        } catch { NSAlert(error: error).runModal() }
+    }
+
     private func newGelWithLabels() {
         guard let ws else { return }
         let panel = NSOpenPanel()

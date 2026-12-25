@@ -346,7 +346,7 @@ def test_the_panel_follows_the_boxes(bench):
     assert panel._rows[1].name.text() == "" and panel._rows[1].name.placeholderText() == "name"
     assert not panel.proposal_row.isHidden() and panel.confirm.text() == "Confirm all"
     assert panel.export.isEnabled() and panel.export.text() == "Export CSV…" and panel.copy.text() == "Copy"
-    assert panel.background.buttons["border"].text() == "Median of border" and panel.border.value() == 3
+    assert panel.background.buttons["border"].text() == "Border" and panel.border.value() == 3
     panel._rows[0].name.setText("P1")   # a name typed in the table is one undo step
     panel._rows[0].name.editingFinished.emit()
     assert b.boxes[0].name == "P1" and b.undo_name == "Name Band Box"

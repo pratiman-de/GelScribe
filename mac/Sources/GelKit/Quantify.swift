@@ -8,6 +8,9 @@ import Foundation
 public enum BoxBackground: String, Codable, Sendable, CaseIterable {
     /// The median of a border `Measurements.border` pixels wide around the box.
     case border
+    /// The mean of the strips `Measurements.border` pixels high right above and right below the box: for a lane with a smear, where a
+    /// border all the way round also sees the clean gaps beside the lane.
+    case aboveBelow = "above_below"
     /// No background is taken off.
     case none
 }
@@ -63,7 +66,7 @@ public struct BandBox: Codable, Equatable, Sendable, Identifiable {
 public struct Measurements: Codable, Equatable, Sendable {
     public var boxes: [BandBox]
     public var background: BoxBackground
-    /// Border width in pixels for `.border`, 1…20.
+    /// Width in pixels of the border, or of the strips above and below, 1…20.
     public var border: Int
 
     public init(boxes: [BandBox] = [], background: BoxBackground = .border, border: Int = 3) {
@@ -83,7 +86,13 @@ public struct Measurements: Codable, Equatable, Sendable {
         [r.x0, r.y0, r.x1, r.y1].allSatisfy { $0.isFinite && abs($0) < 1e7 } && r.x1 > r.x0 && r.y1 > r.y0
     }
     /// What the numbers were taken off, for the table and the CSV.
-    public var method: String { background == .border ? "median of a \(border) px border" : "none" }
+    public var method: String {
+        switch background {
+        case .border: "median of a \(border) px border"
+        case .aboveBelow: "mean of \(border) px above and below"
+        case .none: "none"
+        }
+    }
 }
 
 /// One box, measured.
@@ -142,6 +151,24 @@ extension GelOps {
                 let n = ring.count
                 bg = n % 2 == 1 ? ring[n / 2] : (ring[n / 2 - 1] + ring[n / 2]) / 2
             }
+        }
+        if settings.background == .aboveBelow {
+            /// A strip's mean over the box's columns, each column by its median, so a speck of dust doesn't count.
+            func strip(_ rows: Range<Int>) -> Double? {
+                var sum = 0.0, columns = 0
+                for x in x0..<x1 {
+                    var v: [Double] = []
+                    for y in rows where !w.padding[y * W + x] { v.append(level(y * W + x)) }
+                    guard !v.isEmpty else { continue }
+                    v.sort()
+                    sum += v.count % 2 == 1 ? v[v.count / 2] : (v[v.count / 2 - 1] + v[v.count / 2]) / 2
+                    columns += 1
+                }
+                return columns > 0 ? sum / Double(columns) : nil
+            }
+            // a box at the gel's edge has one of them only
+            let sides = [strip(max(0, y0 - settings.border)..<y0), strip(y1..<min(H, y1 + settings.border))].compactMap { $0 }
+            if !sides.isEmpty { bg = sides.reduce(0, +) / Double(sides.count) }
         }
         var sum = 0.0, n = 0, saturated = 0
         for y in y0..<y1 {
