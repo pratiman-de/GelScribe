@@ -1,5 +1,5 @@
-"""The update notice: ask GitHub once a day whether a newer release exists. Nothing is downloaded or installed; the
-only thing sent is one GET with a User-Agent. Qt-free, and the fetch is injectable so tests need no network."""
+"""The update notice: ask GitHub once a day whether a newer release exists. Nothing is downloaded or installed here (an installed
+copy on Windows does that through app/win_updates.py); the only thing sent is one GET with a User-Agent. Qt-free, and the fetch is injectable so tests need no network."""
 from __future__ import annotations
 
 import json
@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 LATEST_URL = "https://api.github.com/repos/pratiman-de/GelScribe/releases/latest"
+#: the list of releases an installed copy on Windows reads (made by build/windows_feed.py, attached to every release)
+WINDOWS_FEED = "https://github.com/pratiman-de/GelScribe/releases/latest/download/appcast-windows.xml"
 TIMEOUT = 10.0
 INTERVAL = 24 * 3600.0
 NOTE_LINES = 6

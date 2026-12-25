@@ -135,9 +135,8 @@ def test_the_scale_under_the_minimum_and_maximum_sliders_holds_still_while_one_i
 def test_dragging_gel_rows_goes_through_the_core_and_a_drag_with_no_rows_keeps_the_old_ones(cut):
     ws = cut.ws
     ws.choose_gel(1)
-    s = ws.project.strips[0]
     ws.live_strip_rows(20, 100)
-    assert (s.top, s.bottom) == (20, 100) and (ws.project.strips[0].top, ws.project.strips[0].bottom) == (20, 100)
+    assert (ws.project.strips[0].top, ws.project.strips[0].bottom) == (20, 100)
     ws.live_strip_rows(-50, 5000)   # clamped to the gel
     assert (ws.project.strips[0].top, ws.project.strips[0].bottom) == (0, 220)
     ws.live_strip_rows(30, 90)
@@ -189,7 +188,7 @@ def test_ticks_and_names_stay_inside_their_gel_when_placed_snapped_and_dragged(c
 
 
 def test_the_tick_editors_suggestion_ranks_a_tick_within_its_own_gel(cut, monkeypatch):
-    from gelscribe.app import window as window_module
+    from gelscribe.app import label_editors as window_module
     ws = cut.ws
     ws.set_ladder_sizes("100 80 60 40 30 20")
     for y in (20, 60):   # two ticks on the lanes gel, then three on gel 2
@@ -201,8 +200,11 @@ def test_the_tick_editors_suggestion_ranks_a_tick_within_its_own_gel(cut, monkey
     opened = []
 
     class Fake:
-        def __init__(self, parent, size, guess, suggestion, *rest):
+        def __init__(self, parent, size, guess, suggestion, *rest, **more):
             opened.append(suggestion)
+
+        def finish(self, *args):
+            pass
 
         def show_beside(self, *args):
             pass
@@ -304,7 +306,7 @@ def test_a_gel_whose_image_cannot_be_read_is_said_so_and_never_exported_or_swapp
     w.export("png")
     w.copy_figure()
     assert not out.exists() and len(boxes) == 2 and all(message in b for b in boxes)
-    assert "Export failed" in boxes[0] and "Copy failed" in boxes[1]
+    assert "Can't export" in boxes[0] and "Can't copy the figure" in boxes[1]
     # it can be chosen but not turned, rotated or lined up, and nothing about it shows another gel's size
     ws.choose_gel(1)
     steps = ws.undo.count()
@@ -502,6 +504,8 @@ def test_the_custom_fill_slider_applies_while_dragged_and_is_one_undo_step(win):
     ws.set_tab("figure")
     settle()
     fig = win.inspector.panels["figure"]
+    fig.cards["rotate"].set_open(True)
+    settle()
     assert fig.fill_value.isVisible() and ws.project.fill_value == 0.9
     steps = ws.undo.count()
     s = fig.fill_value.slider
@@ -605,7 +609,7 @@ def test_the_own_ladder_checkbox_belongs_to_the_chosen_gel_and_is_undoable(cut):
     settle()
     own = cut.inspector.panels["figure"].gels.own
     assert own.isVisible() and not own.isEnabled() and not own.isChecked()   # the top gel always starts its ladder
-    assert "start again from the top instead of carrying on from the gel above" in cut.inspector.panels["figure"].gels.own_caption.text()
+    assert "start again from the top instead of carrying on from the gel above" in cut.inspector.panels["figure"].gels.own.toolTip()
     ws.choose_gel(1)
     settle()
     assert own.isEnabled() and not own.isChecked()
@@ -810,7 +814,7 @@ def test_copy_figure_and_export_say_why_strict_cannot_stack_the_gels(win, tmp_pa
     assert ws.export_problem == why
     win.copy_figure()
     win.export("png")
-    assert [b.split("\n\n")[0] for b in boxes] == ["Copy failed.", "Export failed."] and all(why in b for b in boxes)
+    assert [b.split("\n\n")[0] for b in boxes] == ["Can't copy the figure", "Can't export"] and all(why in b for b in boxes)
     ws.set_strict(False)
     assert ws.export_problem is None
     win.copy_figure()

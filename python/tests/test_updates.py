@@ -8,12 +8,12 @@ from PySide6.QtWidgets import QApplication, QCheckBox, QMenu
 from gelscribe import __version__
 from gelscribe.core import updates
 
-SAMPLE = json.dumps({"tag_name": "v0.3", "html_url": "https://github.com/pratiman-de/GelScribe/releases/tag/v0.3",
+SAMPLE = json.dumps({"tag_name": "v99.3", "html_url": "https://github.com/pratiman-de/GelScribe/releases/tag/v99.3",
                      "body": "## What's new\n\nFaster export\n\n- one\n- two\n- three\n- four\n- five\n- six"})
 
 
-def test_version_is_0_1_1():
-    assert __version__ == "0.1.2"
+def test_the_version():
+    assert __version__ == "1.0.0"
 
 
 def test_version_order():
@@ -39,7 +39,7 @@ def test_a_suffix_after_the_numbers_is_ignored_and_a_link_must_be_https():
 
 def test_parse_release():
     r = updates.parse_release(SAMPLE)
-    assert r.version == "0.3" and r.url.endswith("/tag/v0.3") and "Faster export" in r.notes
+    assert r.version == "99.3" and r.url.endswith("/tag/v99.3") and "Faster export" in r.notes
     assert updates.parse_release(SAMPLE.encode()) == r
     for bad in ("not json", "{}", '{"tag_name": "nightly", "html_url": "x"}', "[]", b"\xff"):
         assert updates.parse_release(bad) is None
@@ -52,8 +52,8 @@ def test_notes_excerpt_is_short():
 
 def test_check_results():
     assert updates.check(lambda v: SAMPLE, "0.1.1").status == "newer"
-    assert updates.check(lambda v: SAMPLE, "0.3").status == "current"
-    assert updates.check(lambda v: SAMPLE, "0.10").status == "current"
+    assert updates.check(lambda v: SAMPLE, "99.3").status == "current"
+    assert updates.check(lambda v: SAMPLE, "99.10").status == "current"
 
     def offline(v):
         raise OSError("offline")
@@ -96,9 +96,11 @@ def ctl():
     c = Controller(QApplication.instance() or QApplication([]))
     c.settings.remove("updateCheckEnabled")
     c.settings.remove("lastUpdateCheck")
+    c.settings.remove("lastUpdateCheckBy")
     yield c
     c.settings.remove("updateCheckEnabled")
     c.settings.remove("lastUpdateCheck")
+    c.settings.remove("lastUpdateCheckBy")
     for w in list(c.windows):
         w.close()
 
@@ -119,12 +121,23 @@ def test_launch_check_shows_notice_and_stores_time(ctl):
     assert ctl.updates.check()
     assert wait(ctl, lambda: ctl.updates.notice is not None)
     n = ctl.updates.notice
-    assert "0.3 is available" in n.findChild(type(n.text)).text()
+    assert "99.3 is available" in n.findChild(type(n.text)).text()
     assert f"You have {__version__}." in n.text.text() and "Faster export" in n.text.text()
     assert n.isVisible() and not n.isModal() and calls == [__version__]
     assert ctl.updates.last_check() is not None
     assert not ctl.updates.check()   # within 24 h: nothing more
     n.close()
+
+
+def test_a_version_that_was_just_installed_checks_at_once(ctl):
+    """The one before it may have checked an hour ago."""
+    ctl.settings.setValue("lastUpdateCheck", time.time() - 3600)
+    ctl.settings.setValue("lastUpdateCheckBy", "0.1.2")
+    ctl.updates.checker.fetch = lambda v: SAMPLE
+    assert ctl.updates.check()
+    assert wait(ctl, lambda: ctl.updates.notice is not None)
+    ctl.updates.notice.close()
+    assert not ctl.updates.check()
 
 
 def test_dont_show_again_turns_it_off(ctl):
@@ -175,7 +188,7 @@ def test_download_opens_release_page(ctl, monkeypatch):
     n = ui.UpdateNotice(updates.parse_release(SAMPLE), "0.1.1", lambda: None)
     n.show()
     n.download_button.click()
-    assert opened == ["https://github.com/pratiman-de/GelScribe/releases/tag/v0.3"]
+    assert opened == ["https://github.com/pratiman-de/GelScribe/releases/tag/v99.3"]
 
 
 def test_settings_checkbox_and_help_menu(ctl):

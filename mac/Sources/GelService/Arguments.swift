@@ -19,6 +19,8 @@ enum Limits {
     static let text = 4096
     /// The lane-label shorthand, in bytes.
     static let shorthand = 200_000
+    /// A figure's number in a project.
+    static let figures = 10_000
 }
 
 /// Numbers as the messages say them: no ".0" on whole values.
@@ -29,6 +31,9 @@ private func show(_ d: Double) -> String {
 /// Reading a tool's arguments. A present argument must be the right kind and inside its range, or the call fails with a
 /// message that names it; nothing is ignored silently, and nothing that isn't a sane number gets past here.
 extension JSONValue {
+    /// The figure a call names (1, the first, when it names none).
+    func figure(_ key: String = "figure") throws -> Int { try optInt(key, 1...Limits.figures) ?? 1 }
+
     /// A given argument. Null counts as not given (models often send null for what they leave out). (Not a `flatMap` with
     /// `nil` inside: JSONValue takes a nil literal itself, so that would hand back `.null` instead of nothing.)
     private func given(_ key: String) -> JSONValue? {
@@ -47,6 +52,10 @@ extension JSONValue {
         guard let s = try optString(key, max: max) else { throw MCPToolError("\(key) is required.") }
         return s
     }
+
+    /// Text that goes into a project: as `optString`, without the control characters a figure can't show (see `withoutControls`).
+    func optText(_ key: String, max: Int = Limits.text) throws -> String? { try optString(key, max: max)?.withoutControls() }
+    func reqText(_ key: String, max: Int = Limits.text) throws -> String { try reqString(key, max: max).withoutControls() }
 
     func optInt(_ key: String, _ range: ClosedRange<Int>) throws -> Int? {
         guard let v = given(key) else { return nil }

@@ -20,7 +20,7 @@ public enum PathRules {
     }
 
     /// `url` with the symlinks of its existing part followed (the rest may not exist yet).
-    static func resolved(_ url: URL) -> URL {
+    public static func resolved(_ url: URL) -> URL {
         let fm = FileManager.default
         var existing = url
         var rest: [String] = []

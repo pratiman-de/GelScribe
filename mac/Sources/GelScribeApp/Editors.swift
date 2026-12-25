@@ -2,19 +2,84 @@ import AppKit
 import GelKit
 import SwiftUI
 
+/// What is being typed in an editor over the canvas. Kept outside the editor's view, so the canvas can take it when the editor closes,
+/// whichever way it closes.
+@Observable final class EditorDraft {
+    var text: String { didSet { if text != oldValue { typed = true; onChange?() } } }
+    var marker: AnnotationMarker { didSet { if marker != oldValue { onChange?() } } }
+    @ObservationIgnored private var taken: (text: String, marker: AnnotationMarker)
+    @ObservationIgnored var onChange: (() -> Void)?
+    /// Something was typed since the text was last taken, even if it says the same again: a guess typed over is the user's own.
+    @ObservationIgnored var typed = false
+
+    init(_ text: String, marker: AnnotationMarker = .arrow) {
+        self.text = text
+        self.marker = marker
+        taken = (text, marker)
+    }
+    /// Something is typed that the project doesn't have yet.
+    var changed: Bool { text != taken.text || marker != taken.marker }
+    func take() { taken = (text, marker); typed = false }
+}
+
+/// A band size as people type it.
+nonisolated enum BandSizeText {
+    /// What one of each unit is worth: lengths in bases, masses in daltons.
+    private static let units: [[String: Double]] = [["bp": 1, "nt": 1, "kb": 1000, "kbp": 1000], ["da": 1, "kd": 1000, "kda": 1000]]
+
+    /// The size in the ladder's `unit`, or nil for something that isn't one ("7O", 0). A unit after the number is taken off ("70 kDa";
+    /// "1.5 kb" is 1500 on a ladder in bp). A comma is a decimal comma, unless exactly three digits follow it and `sizes`, the
+    /// ladder's own, are nearer to the number with thousands ("1,000" is 1000 on a ladder in bp, "1,500" is 1.5 on one in kb).
+    static func parse(_ text: String, unit: String, sizes: [Double]) -> Double? {
+        var number = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), factor = 1.0
+        let own = unit.trimmingCharacters(in: .whitespaces).lowercased()
+        let known = ([own] + units.flatMap(\.keys)).filter { !$0.isEmpty && number.hasSuffix($0) }
+        if let typed = known.max(by: { $0.count < $1.count }) {
+            number = String(number.dropLast(typed.count)).trimmingCharacters(in: .whitespaces)
+            if let kind = units.first(where: { $0[typed] != nil && $0[own] != nil }) { factor = kind[typed]! / kind[own]! }
+        }
+        let parts = number.split(separator: ",", omittingEmptySubsequences: false)
+        if parts.count > 1 {
+            let last = parts[parts.count - 1].split(separator: ".", omittingEmptySubsequences: false)
+            let groups = parts[1..<(parts.count - 1)] + [last[0]]
+            let grouped = (1...3).contains(parts[0].count) && parts[0] != "0" && groups.allSatisfy { $0.count == 3 } && last.count <= 2
+            let thousands = grouped ? value(number.replacingOccurrences(of: ",", with: "")) : nil
+            // one comma and no dot: it may be either
+            let decimal = parts.count == 2 && last.count == 1 ? value(number.replacingOccurrences(of: ",", with: ".")) : nil
+            if let t = thousands, let d = decimal { return off(t * factor, sizes) <= off(d * factor, sizes) ? t * factor : d * factor }
+            return (thousands ?? decimal).map { $0 * factor }
+        }
+        return value(number).map { $0 * factor }
+    }
+
+    /// Digits with at most one dot, more than zero.
+    private static func value(_ s: String) -> Double? {
+        guard s.allSatisfy({ $0 == "." || ($0.isASCII && $0.isNumber) }), let v = Double(s), v.isFinite, v > 0 else { return nil }
+        return v
+    }
+
+    /// How many times too big or too small `v` is for a ladder of these sizes (1 = inside it). With no sizes, big numbers are the odd ones.
+    private static func off(_ v: Double, _ sizes: [Double]) -> Double {
+        guard let low = sizes.filter({ $0 > 0 }).min(), let high = sizes.max() else { return v }
+        return max(v / high, low / v, 1)
+    }
+}
+
 /// Size for a ladder tick. Pre-filled with the next size in the ladder's list — a guess you confirm with Return,
 /// or replace by typing or picking another size.
 struct TickEditor: View {
-    let initial: Double?
+    @Bindable var draft: EditorDraft
     let isGuess: Bool
-    let suggestion: Double?
+    /// The size the tick has or is thought to have, marked among the chips.
+    let likely: Double?
     let ladderSizes: [Double]
     let unit: String
-    let onCommit: (Double?) -> Void
+    /// Return, Done or a chip. (What is typed is also taken when the editor closes any other way but Esc.)
+    let onDone: () -> Void
+    let onCancel: () -> Void
     let onSkip: () -> Void
     let onDelete: () -> Void
 
-    @State private var text = ""
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -29,13 +94,17 @@ struct TickEditor: View {
                 }
             }
             HStack(spacing: 8) {
-                TextField("size", text: $text)
+                TextField("size", text: $draft.text)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(.body, design: .rounded).monospacedDigit())
                     .frame(width: 96)
                     .focused($focused)
-                    .onSubmit(commit)
+                    .onSubmit(onDone)
+                    .help("Return to confirm · Tab for the next tick, ⇧Tab for the one before")
                 Text(unit).foregroundStyle(.secondary)
+            }
+            if !draft.text.trimmingCharacters(in: .whitespaces).isEmpty, BandSizeText.parse(draft.text, unit: unit, sizes: ladderSizes) == nil {
+                Text("Not a size. The tick keeps the one it has.").font(.caption).foregroundStyle(.orange)
             }
             if !ladderSizes.isEmpty {
                 // five columns of chips; bp ladders go to 10000, which needs wider chips and so four columns
@@ -43,10 +112,10 @@ struct TickEditor: View {
                 LazyVGrid(columns: Array(repeating: GridItem(.fixed(wide ? 58 : 46), spacing: 6), count: wide ? 4 : 5), alignment: .leading, spacing: 6) {
                     ForEach(ladderSizes, id: \.self) { s in
                         Button(FigureLayoutEngine.formatSize(s)) {
-                            text = FigureLayoutEngine.formatSize(s)
-                            commit()
+                            draft.text = FigureLayoutEngine.formatSize(s)
+                            onDone()
                         }
-                        .buttonStyle(ChipStyle(highlighted: s == (initial ?? suggestion)))
+                        .buttonStyle(ChipStyle(highlighted: s == likely))
                     }
                 }
             }
@@ -57,45 +126,38 @@ struct TickEditor: View {
                 Spacer()
                 Button(role: .destructive, action: onDelete) { Image(systemName: "trash") }
                     .buttonStyle(.borderless).foregroundStyle(.red).help("Delete tick")
-                Button("Done", action: commit).keyboardShortcut(.defaultAction)
+                Button("Done", action: onDone).keyboardShortcut(.defaultAction)
             }
         }
         .padding(16)
         .frame(width: 296)
-        .onAppear {
-            text = (initial ?? suggestion).map(FigureLayoutEngine.formatSize) ?? ""
-            focused = true
-        }
-    }
-
-    private func commit() {
-        let t = text.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespaces)
-        onCommit(t.isEmpty ? nil : Double(t))
+        .onExitCommand(perform: onCancel)
+        .onAppear { focused = true }
     }
 }
 
 /// Name for a band at the gel edge, such as the protein it is.
 struct NameEditor: View {
-    let initial: BandAnnotation
+    @Bindable var draft: EditorDraft
     let recent: [String]
     let size: Double
-    let onCommit: (String, AnnotationMarker) -> Void
+    /// Return, Done or a recent name (see `TickEditor.onDone`).
+    let onDone: () -> Void
+    let onCancel: () -> Void
     let onSize: (Double) -> Void
     let onDelete: () -> Void
     /// Takes a name off the recent list (right-click a name).
     var onForget: (String) -> Void = { _ in }
 
-    @State private var text = ""
     @State private var shown: [String] = []
-    @State private var marker: AnnotationMarker = .arrow
     @State private var pt: Double = 7
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Band name").font(.headline)
-            LabelField(text: $text, placeholder: "Name") { onCommit(text, marker) }
-                .help("Return to finish · ⌘↩ starts a new line")
-            Picker("Marker", selection: $marker) {
+            LabelField(text: $draft.text, placeholder: "Name", onSubmit: onDone, onCancel: onCancel)
+                .help("Return to finish · Tab for the next name, ⇧Tab for the one before · ⌘↩ starts a new line")
+            Picker("Marker", selection: $draft.marker) {
                 Text("Arrow").tag(AnnotationMarker.arrow)
                 Text("Tick").tag(AnnotationMarker.tick)
                 Text("Bracket").tag(AnnotationMarker.bracket)
@@ -111,9 +173,9 @@ struct NameEditor: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Recent").font(.caption).foregroundStyle(.secondary)
                     FlowRow(items: shown) { name in
-                        Button(name) { text = name; onCommit(name, marker) }
-                            .buttonStyle(ChipStyle(highlighted: false))
-                            .help("Right-click to remove it from the recent names")
+                        Button(name) { draft.text = name; onDone() }
+                            .buttonStyle(ChipStyle(highlighted: false, cutsLongText: true))
+                            .help("\(name)\nRight-click to remove it from the recent names")
                             .contextMenu {
                                 Button("Remove from Recent Names") { shown.removeAll { $0 == name }; onForget(name) }
                             }
@@ -126,16 +188,15 @@ struct NameEditor: View {
                     .buttonStyle(.borderless)
                     .foregroundStyle(.red)
                 Spacer()
-                Button("Done") { onCommit(text, marker) }
+                Button("Done", action: onDone)
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(PrimaryButtonStyle())
             }
         }
         .padding(16)
         .frame(width: EditorLayout.width + 32)
+        .onExitCommand(perform: onCancel)
         .onAppear {
-            text = initial.text
-            marker = initial.marker
             pt = size
             shown = recent
         }
@@ -144,33 +205,37 @@ struct NameEditor: View {
 
 struct TextEditorPopover: View {
     let title: String
-    let initial: String
+    @Bindable var draft: EditorDraft
     /// Size of this label and what the stepper changes ("this label" or the whole kind).
     let size: Double
     let sizeScope: String
-    let onCommit: (String) -> Void
+    /// There are others of its kind, which Tab goes to.
+    var hasNext = false
+    /// Return or Done (see `TickEditor.onDone`).
+    let onDone: () -> Void
+    let onCancel: () -> Void
     let onSize: (Double) -> Void
-    @State private var text = ""
     @State private var pt: Double = 7
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(title).font(.headline)
-            LabelField(text: $text) { onCommit(text) }
-                .help("Return to finish · ⌘↩ starts a new line")
+            LabelField(text: $draft.text, onSubmit: onDone, onCancel: onCancel)
+                .help("Return to finish · " + (hasNext ? "Tab for the next label, ⇧Tab for the one before · " : "") + "⌘↩ starts a new line")
             EditorRow("Size") { SizeStepper(value: $pt) { onSize($0) } }
             Text("The size changes \(sizeScope). ⌘↩ starts a new line.").font(.caption).foregroundStyle(.secondary)
             Divider()
             HStack {
                 Spacer()
-                Button("Done") { onCommit(text) }
+                Button("Done", action: onDone)
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(PrimaryButtonStyle())
             }
         }
         .padding(16)
         .frame(width: EditorLayout.width + 32)
-        .onAppear { text = initial; pt = size }
+        .onExitCommand(perform: onCancel)
+        .onAppear { pt = size }
     }
 }
 
@@ -183,7 +248,7 @@ struct SizeStepper: View {
         HStack(spacing: 0) {
             step("minus", -0.5, help: "Smaller")
             HStack(alignment: .firstTextBaseline, spacing: 3) {
-                TextField("", value: Binding(get: { value }, set: { set($0) }), format: .number.precision(.fractionLength(0...1)))
+                TextField("", value: Binding(get: { value }, set: { typed($0) }), format: .number.precision(.fractionLength(0...1)))
                     .textFieldStyle(.plain)
                     .multilineTextAlignment(.trailing)
                     .font(.system(.body, design: .rounded).monospacedDigit())
@@ -212,6 +277,9 @@ struct SizeStepper: View {
         .help(help)
     }
 
+    /// From the text field: the number it shows, left as it was, changes nothing (it is rounded to show it).
+    private func typed(_ v: Double) { if abs(v - value) >= 0.05 { set(v) } }
+
     private func set(_ v: Double) {
         let x = min(max((v * 2).rounded() / 2, 3), 48)
         value = x
@@ -238,11 +306,14 @@ struct EditorRow<Control: View>: View {
 
 struct ChipStyle: ButtonStyle {
     let highlighted: Bool
+    /// A text too long for the row is cut in the middle; else a chip is always as wide as its text.
+    var cutsLongText = false
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
             .lineLimit(1)   // never "1000" over "0"
-            .fixedSize()
+            .truncationMode(.middle)
+            .fixedSize(horizontal: !cutsLongText, vertical: true)
             .padding(.horizontal, 8)
             .frame(minWidth: 46, minHeight: 24)
             .background(
@@ -263,11 +334,16 @@ struct FlowRow<Item: Hashable, Content: View>: View {
 
 struct FlowLayout: Layout {
     var spacing: CGFloat = 6
+    /// Its own size, or what it makes of a whole row when that is wider.
+    private func size(_ s: LayoutSubview, within row: CGFloat) -> CGSize {
+        let own = s.sizeThatFits(.unspecified)
+        return own.width > row ? s.sizeThatFits(ProposedViewSize(width: row, height: nil)) : own
+    }
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let maxW = proposal.width ?? 280
         var x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0, widest: CGFloat = 0
         for s in subviews {
-            let sz = s.sizeThatFits(.unspecified)
+            let sz = size(s, within: maxW)
             if x > 0 && x + sz.width > maxW { x = 0; y += rowH + spacing; rowH = 0 }
             x += sz.width + spacing
             rowH = max(rowH, sz.height)
@@ -278,7 +354,7 @@ struct FlowLayout: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         var x = bounds.minX, y = bounds.minY, rowH: CGFloat = 0
         for s in subviews {
-            let sz = s.sizeThatFits(.unspecified)
+            let sz = size(s, within: bounds.width)
             if x > bounds.minX && x + sz.width > bounds.maxX { x = bounds.minX; y += rowH + spacing; rowH = 0 }
             s.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(sz))
             x += sz.width + spacing
@@ -368,11 +444,50 @@ struct AngleField: NSViewRepresentable {
     }
 }
 
+/// The line between gels as #RRGGBB, to type: RRGGBB and #RGB are fine too. It shows the color as it was normalized, and goes back to
+/// what it was when what's typed isn't a color. AppKit underneath, as `AngleField` is: leaving the field takes what was typed at once,
+/// before anything else (another figure being chosen) happens, and a field that wasn't changed takes nothing.
+struct SeparatorHexField: NSViewRepresentable {
+    let color: SeparatorColor
+    let commit: (SeparatorColor) -> Void
+
+    func makeNSView(context: Context) -> NSTextField {
+        let f = NSTextField(string: color.hex)
+        f.placeholderString = "#000000"
+        f.bezelStyle = .roundedBezel
+        f.font = .monospacedSystemFont(ofSize: NSFont.preferredFont(forTextStyle: .callout).pointSize, weight: .regular)
+        f.delegate = context.coordinator
+        f.toolTip = "The color of the line as #RRGGBB (RRGGBB and #RGB work too). Gray figures use its brightness."
+        return f
+    }
+
+    func updateNSView(_ f: NSTextField, context: Context) {
+        context.coordinator.parent = self
+        if f.currentEditor() == nil, f.stringValue != color.hex { f.stringValue = color.hex }   // never under the user's typing
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: SeparatorHexField
+        init(_ parent: SeparatorHexField) { self.parent = parent }
+
+        func controlTextDidEndEditing(_ note: Notification) {
+            guard let f = note.object as? NSTextField else { return }
+            let typed = SeparatorColor(parsing: f.stringValue)
+            f.stringValue = (typed ?? parent.color).hex
+            if let typed, typed != parent.color { parent.commit(typed) }
+        }
+    }
+}
+
 /// A label's text, focused and selected when it appears. Return finishes; ⌘↩ (or ⌥↩) puts a line break in the label.
 struct LabelField: NSViewRepresentable {
     @Binding var text: String
     var placeholder = ""
     var onSubmit: () -> Void = {}
+    /// Esc. Nil: it goes on to whatever the field is in.
+    var onCancel: (() -> Void)?
 
     func makeNSView(context: Context) -> NSTextField {
         let f = Field(string: text)
@@ -429,6 +544,7 @@ struct LabelField: NSViewRepresentable {
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
+            if sel == #selector(NSResponder.cancelOperation(_:)), let cancel = parent.onCancel { cancel(); return true }
             guard sel == #selector(NSResponder.insertNewline(_:)) else { return false }   // ⌥↩ still inserts a line break
             parent.text = textView.string
             parent.onSubmit()

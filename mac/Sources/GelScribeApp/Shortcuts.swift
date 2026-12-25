@@ -50,11 +50,11 @@ struct KeyCombo: Codable, Hashable {
 }
 
 enum ShortcutID: String, CaseIterable, Identifiable {
-    case toolSelect, toolLanes, toolLadder, toolNames, toolCrop, toolStraighten, toolPan
+    case toolSelect, toolLanes, toolLadder, toolNames, toolMeasure, toolCrop, toolStraighten, toolPan
     case exportPDF, exportTIFF, exportPNG, exportSVG, copyFigure
     case newGelWithLabels, copyLabels, pasteLabels, pasteLabelsAndPositions
     case biggerText, smallerText
-    case zoomFit, zoomActual, zoomIn, zoomOut, toggleGuides, toggleInspector, brightnessContrast
+    case zoomFit, zoomActual, zoomIn, zoomOut, toggleGuides, toggleInspector, toggleFigures, brightnessContrast
 
     var id: String { rawValue }
 
@@ -64,6 +64,7 @@ enum ShortcutID: String, CaseIterable, Identifiable {
         case .toolLanes: .lanes
         case .toolLadder: .ladder
         case .toolNames: .names
+        case .toolMeasure: .measure
         case .toolCrop: .crop
         case .toolStraighten: .straighten
         case .toolPan: .pan
@@ -104,6 +105,7 @@ enum ShortcutID: String, CaseIterable, Identifiable {
         case .toggleGuides: return "Show or Hide Guides"
         case .brightnessContrast: return "Brightness & Contrast…"
         case .toggleInspector: return "Show or Hide Inspector"
+        case .toggleFigures: return "Show or Hide Figures"
         default: return rawValue
         }
     }
@@ -125,6 +127,7 @@ enum ShortcutID: String, CaseIterable, Identifiable {
         case .zoomOut: return KeyCombo("-", command: true)
         case .toggleGuides: return KeyCombo("'", command: true)
         case .toggleInspector: return KeyCombo("i", command: true, option: true)
+        case .toggleFigures: return KeyCombo("1", command: true, option: true)
         case .brightnessContrast: return KeyCombo("b", command: true, shift: true)
         default: return nil
         }
@@ -139,18 +142,28 @@ final class ShortcutStore {
 
     /// The user's changes; a nil value means "no shortcut".
     private var changes: [String: KeyCombo?]
+    @ObservationIgnored private let defaults: UserDefaults
 
-    private init() {
-        let data = UserDefaults.standard.data(forKey: Self.defaultsKey)
+    /// `defaults`: tests pass a suite of their own.
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let data = defaults.data(forKey: Self.defaultsKey)
         changes = data.flatMap { try? JSONDecoder().decode([String: KeyCombo?].self, from: $0) } ?? [:]
     }
 
+    /// A default the user already gave to another command is no shortcut at all: a command that is new in this version doesn't take
+    /// a key the user had set before it came.
     func combo(_ id: ShortcutID) -> KeyCombo? {
         if let change = changes[id.rawValue] { return change }
-        return id.defaultCombo
+        guard let own = id.defaultCombo else { return nil }
+        let taken = ShortcutID.allCases.contains { other in other != id && changes[other.rawValue].flatMap { $0 } == own }
+        return taken ? nil : own
     }
 
     func shortcut(_ id: ShortcutID) -> KeyboardShortcut? { combo(id)?.keyboardShortcut }
+
+    /// " (⇧⌘C)" to end a tooltip with; nothing for a command without a shortcut.
+    func hint(_ id: ShortcutID) -> String { combo(id).map { " (\($0.display))" } ?? "" }
 
     func isChanged(_ id: ShortcutID) -> Bool { changes[id.rawValue] != nil }
 
@@ -197,12 +210,12 @@ final class ShortcutStore {
     var anyChanged: Bool { !changes.isEmpty }
 
     private func changed() {
-        UserDefaults.standard.set(try? JSONEncoder().encode(changes), forKey: Self.defaultsKey)
+        defaults.set(try? JSONEncoder().encode(changes), forKey: Self.defaultsKey)
         // SwiftUI refreshes a menu's key equivalents only when the menu opens, so until then the old keys would
         // still work and the new ones wouldn't. Refresh them once SwiftUI has rebuilt the commands.
         Task {
             try? await Task.sleep(for: .milliseconds(100))
-            NSApp.mainMenu.map(Self.refresh)
+            NSApp?.mainMenu.map(Self.refresh)
         }
     }
 

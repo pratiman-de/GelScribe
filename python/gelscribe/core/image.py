@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import io
+import math
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -18,7 +19,8 @@ from typing import Optional
 import numpy as np
 from scipy import ndimage
 
-from .model import DisplaySettings, GelProject, PixelRect, ValueScale, flip_mirrors
+from .model import DisplaySettings, GelProject, PixelRect, ValueScale, flip_mirrors, sround
+from .rgb_gray import gray_of
 
 
 class ImageError(Exception):
@@ -45,10 +47,13 @@ def _imagej_range(description: Optional[str]) -> Optional[tuple[float, float]]:
     return (lo, hi) if lo is not None and hi is not None and hi > lo else None
 
 
-CMYK_MESSAGE = ("This image is in CMYK, a colour format for printing, which GelScribe doesn't support. Convert it to "
+CMYK_MESSAGE = ("This image is in CMYK, a color format for printing, which GelScribe doesn't support. Convert it to "
                 "RGB and open that.")
 
 
+UNREADABLE = "The file could not be read as an image."
+#: the biggest image that is opened: decoding takes many bytes per pixel, so a small file can hold more than the memory there is
+MAX_PIXELS = 250_000_000
 HEIC_MESSAGE = "HEIC images aren't supported in the Python version. Export the image as PNG or TIFF and open that."
 _HEIC_BRANDS = (b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1")
 
@@ -93,8 +98,15 @@ def _decode_tiff(data: bytes):
     return arr, inverted, rng, icc
 
 
-def _decode_pil(data: bytes):
+def _pil():
+    """Pillow's Image without its own limit, a lower one that would call a large scan unreadable: MAX_PIXELS is checked instead."""
     from PIL import Image
+    Image.MAX_IMAGE_PIXELS = None
+    return Image
+
+
+def _decode_pil(data: bytes):
+    Image = _pil()
     im = Image.open(io.BytesIO(data))
     im.load()
     mode = im.mode
@@ -136,10 +148,9 @@ def _is_png16_color(data: bytes) -> bool:
 def _decode_png16(data: bytes):
     """Such a PNG at its full 16 bits (imagecodecs; transparency is dropped, as for the 8-bit ones)."""
     import imagecodecs
-    from PIL import Image
     arr = imagecodecs.png_decode(data)
     try:
-        icc = Image.open(io.BytesIO(data)).info.get("icc_profile")   # known before the pixels are read
+        icc = _pil().open(io.BytesIO(data)).info.get("icc_profile")   # known before the pixels are read
     except Exception:   # Pillow can refuse a very large image that was read fine
         icc = None
     return arr, False, None, icc if isinstance(icc, bytes) else None
@@ -166,6 +177,71 @@ def _normalise(arr: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(arr)
 
 
+def _whole_numbers(arr: np.ndarray) -> Optional[np.ndarray]:
+    """A gray 16- or 32-bit floating-point image in which every value is a whole number from 0 to 65535, as the 16-bit
+    integer image of the same values, so nothing is converted. LI-COR's Image Studio writes its raw scans this way:
+    counts stored as 16-bit floating-point numbers. A 16-bit float's +infinity, which that format uses for anything
+    over its largest number (65504) and the scanner for a saturated pixel, becomes 65535, the top of the scale. None
+    for any other image, which stays refused."""
+    if arr.ndim != 2 or arr.dtype not in (np.float16, np.float32) or arr.size == 0:
+        return None
+    v = arr.astype(np.float64)
+    if arr.dtype == np.float16:
+        v[np.isposinf(v)] = 65535.0
+    with np.errstate(invalid="ignore"):
+        if not bool(((v >= 0) & (v <= 65535) & (v == np.floor(v))).all()):   # NaN fails the first test
+            return None
+    return v.astype(np.uint16)
+
+
+def pixel_size(data: bytes) -> Optional[tuple[int, int]]:
+    """A file's size in pixels, from its header without decoding the picture; None when it can't be read."""
+    try:
+        if data[:4] in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"):
+            import tifffile
+            with tifffile.TiffFile(io.BytesIO(data)) as tf:
+                return int(tf.pages[0].imagewidth), int(tf.pages[0].imagelength)
+        with _pil().open(io.BytesIO(data)) as im:
+            return im.size
+    except Exception:   # anything the decoders can't read
+        return None
+
+
+#: an orientation tag as (quarter turns clockwise, then the flip as shown)
+_ORIENTATIONS = {2: (0, "horizontal"), 3: (2, "none"), 4: (0, "vertical"), 5: (1, "horizontal"), 6: (1, "none"),
+                 7: (1, "vertical"), 8: (3, "none")}
+
+
+def orientation(data: bytes) -> tuple[int, str]:
+    """The Turn and Flip that show the file's pixels the way its orientation tag asks (as other programs do), none when it has no such
+    tag. The pixels themselves are always read as stored."""
+    try:
+        if data[:4] in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"):
+            import tifffile
+            with tifffile.TiffFile(io.BytesIO(data)) as tf:
+                tag = tf.pages[0].tags.get(274)
+                value = int(tag.value) if tag is not None else 1
+        else:
+            with _pil().open(io.BytesIO(data)) as im:
+                value = int(im.getexif().get(274, 1))
+    except Exception:
+        return 0, "none"
+    return _ORIENTATIONS.get(value, (0, "none"))
+
+
+def page_count(data: bytes) -> int:
+    """How many images the file holds (the pages of a TIFF); only the first is read."""
+    try:
+        if data[:4] in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"):
+            import tifffile
+            with tifffile.TiffFile(io.BytesIO(data)) as tf:
+                return len(tf.pages)
+        with _pil().open(io.BytesIO(data)) as im:
+            return int(getattr(im, "n_frames", 1))
+    except Exception:
+        return 0
+
+
 class SourceImage:
     """The original file, exactly as imported. Never modified; everything else is derived from it."""
 
@@ -173,6 +249,10 @@ class SourceImage:
         self.data = bytes(data)
         if _is_heic(self.data):
             raise ImageError(HEIC_MESSAGE)
+        w, h = pixel_size(self.data) or (0, 0)   # by its header, before anything is decoded
+        if w * h > MAX_PIXELS:
+            raise ImageError(f"This image is {w}×{h} pixels ({sround(w * h / 1e6):.0f} megapixels). GelScribe opens images up to "
+                             f"{MAX_PIXELS // 1_000_000} megapixels. Make it smaller in your scanner's software and open that.")
         try:
             if self.data[:4] in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"):
                 arr, inverted, rng, icc = _decode_tiff(self.data)
@@ -183,8 +263,13 @@ class SourceImage:
         except ImageError:
             raise
         except Exception as e:   # anything the decoders can't read
-            raise ImageError("The file could not be read as an image.") from e
-        if arr.dtype.kind == "f":   # their values can't be kept exactly the way integers are
+            raise ImageError(UNREADABLE) from e
+        #: the file stores whole-number counts as floating-point numbers (LI-COR's raw TIFFs); read as the same 16-bit integers
+        self.counts_from_float = False
+        counts = _whole_numbers(arr)
+        if counts is not None:
+            arr, self.counts_from_float = counts, True
+        if arr.dtype.kind == "f":   # other floating-point values can't be kept exactly the way integers are
             raise ImageError(f"This image has {arr.dtype.itemsize * 8}-bit floating-point values, which GelScribe doesn't "
                              "support. Export it from your scanner's software as a 16-bit TIFF and open that.")
         if arr.dtype.kind in "iu" and arr.dtype.itemsize >= 4:   # 32-bit integers can't be kept exactly either (or shown as 16-bit)
@@ -220,7 +305,7 @@ class SourceImage:
         """Float 0…1 (0 = black), what analysis and the display mapping work on."""
         a = self._unit()
         if a.ndim == 3:
-            a = a[..., 0] * 0.2126 + a[..., 1] * 0.7152 + a[..., 2] * 0.0722
+            return gray_of(a, self.icc_profile)
         return np.clip(np.nan_to_num(a), 0, 1).astype(np.float32)
 
     @property
@@ -327,8 +412,8 @@ def _bands(h: int, work, serial_below: int = 1 << 18, pixels: int = 0):
 
 def _turn(h: int, w: int, degrees: float):
     """The turn of rotated(): its cosine and sine, the centre, and the columns' and rows' offsets from it (float32 all)."""
-    t = np.float32(np.radians(degrees))
-    c, s = np.float32(np.cos(t)), np.float32(np.sin(t))
+    t = degrees * math.pi / 180   # in double precision until here, as on the Mac
+    c, s = np.float32(math.cos(t)), np.float32(math.sin(t))
     cx, cy = np.float32((w - 1) / 2), np.float32((h - 1) / 2)
     dx = np.arange(w, dtype=np.float32) - cx
     dy = np.arange(h, dtype=np.float32) - cy
@@ -373,7 +458,7 @@ def rotated(img: np.ndarray, degrees: float, fill: float, levels: bool = False) 
         x0, y0 = np.floor(sx).astype(np.int64), np.floor(sy).astype(np.int64)
         ok = (x0 >= 0) & (y0 >= 0) & (x0 < w - 1) & (y0 < h - 1)
         x0o, y0o = x0[ok], y0[ok]
-        fx, fy = sx[ok] - x0o, sy[ok] - y0o
+        fx, fy = sx[ok] - x0o.astype(np.float32), sy[ok] - y0o.astype(np.float32)
         at = y0o * w + x0o
         if img.ndim == 3:
             fx, fy = fx[:, None], fy[:, None]
@@ -390,46 +475,117 @@ def rotated(img: np.ndarray, degrees: float, fill: float, levels: bool = False) 
 _CROSS = ndimage.generate_binary_structure(2, 1)
 
 
+def _is_wedge(region: np.ndarray, px: np.ndarray, v: np.float32, mode: np.float32, tol: np.float32) -> bool:
+    """Whether the flat region (a mask; value v, holding at least one image corner) is what a rotation leaves: at every corner it holds,
+    the part of the image on one side of a straight line that is neither horizontal nor vertical. Two such corners may touch along the
+    image's edge. The line is measured from the image's edge inwards, column by column (row by row for a steep one)."""
+    h, w = px.shape
+    # near the edge a JPEG's or a resampled picture's fill wavers, so what counts as fill is a little wider than the flat region
+    near = np.abs(px - v) <= max(tol, np.float32(abs(mode - v) * np.float32(0.25)))
+
+    def corner(right: bool, bottom: bool, rows: bool) -> Optional[tuple[int, float]]:
+        """The wedge at one corner, looking from it along one side and into the picture: how many pixels it covers, or None."""
+        m = near[::-1 if bottom else 1, ::-1 if right else 1]
+        m = m if rows else m.T   # (along the side, into the picture)
+        U, D = m.shape
+        d = np.where(m.all(axis=1), D, np.argmin(m, axis=1))
+        ends = np.nonzero(d <= 1)[0]   # the wedge's tip, or a one-pixel seam along the edge to the next one
+        depth = d[:ends[0]] if ends.size else d
+        open_ = np.nonzero(depth < D)[0]   # where the line is inside the image
+        if len(open_) < 8:
+            return None
+        # the line through most of the points: the median slope between points half the range apart, then the median offset
+        half = len(open_) // 2
+        i, j = open_[:len(open_) - half], open_[half:]
+        b = float(np.median((depth[j] - depth[i]) / (j - i)))
+        a = float(np.median(depth[open_] - b * open_))
+        if abs(b) < 0.004 or abs(b) * len(open_) < 2:   # level: a border or a band across, not a rotation
+            return None
+        # gel as dark or as light as the fill may touch it and make it look deeper here and there; it is never shallower
+        n = len(depth)
+        line = np.minimum(a + b * np.arange(n), float(D))
+        area = float(np.maximum(0, line).sum())
+        off = np.minimum(depth - line, 1.5)
+        short, long = int((depth < line - 1.5).sum()), int((depth > line + 3).sum())
+        if n < U and a + b * n > 3.5 + abs(b):   # where it ends the line has reached the image's edge
+            return None
+        # the end of a thin saturated band is only a few rows deep, so its curve must be told from a straight line by less than a
+        # pixel (whole pixels alone put a straight line about 0.3 off)
+        if max(0.0, float(line.max())) < 8 and math.sqrt(float((off * off).sum()) / n) > 0.42:
+            return None
+        return (len(open_), area) if short <= 1 + n // 200 and long * 4 <= n else None
+
+    covered, corners = 0.0, 0
+    for right, bottom in ((False, False), (True, False), (False, True), (True, True)):
+        if not region[h - 1 if bottom else 0, w - 1 if right else 0]:
+            continue
+        corners += 1
+        fits = [f for f in (corner(right, bottom, False), corner(right, bottom, True)) if f is not None]
+        if fits:
+            covered += max(fits, key=lambda f: f[0])[1]
+    # and the wedges are all there is of it, but for a one-pixel seam between two: nothing else flat hangs on to them
+    return covered > 0 and float(region.sum()) <= covered * 1.1 + (w + h if corners > 1 else 50)
+
+
+def flat_corners(img: np.ndarray, tol: float = 1 / 255, min_pixels: int = 500) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The flat regions that hold a corner and differ from the background, each dilated by 3 px: (wedges, lighter, darker). wedges is
+    what padding_mask gives; the others are image data, mostly the empty scanner around a membrane, by the side of the background
+    they are on."""
+    h, w = img.shape
+    masks = [np.zeros(img.shape, dtype=bool) for _ in range(3)]
+    if w <= 2 or h <= 2:
+        return tuple(masks)
+    tol = np.float32(tol)
+    hist = np.bincount(np.floor(img * np.float32(255) + np.float32(0.5)).astype(np.int64).ravel(), minlength=256)
+    mode = np.float32(int(np.argmax(hist))) / np.float32(255)
+    seen = np.zeros(img.shape, dtype=bool)
+    for (y, x) in [(0, 0), (0, w - 1), (h - 1, 0), (h - 1, w - 1)]:
+        if seen[y, x]:
+            continue
+        v = np.float32(img[y, x])
+        if abs(v - mode) <= np.float32(8 / 255):
+            continue   # the background itself, even if flat
+        lab, _ = ndimage.label((np.abs(img - v) <= tol) & ~seen, structure=_CROSS)
+        region = lab == lab[y, x]
+        seen |= region
+        if int(region.sum()) >= min_pixels:
+            masks[0 if _is_wedge(region, img, v, mode, tol) else 1 if v > mode else 2] |= region
+    return tuple(ndimage.binary_dilation(m, structure=_CROSS, iterations=3) if m.any() else m for m in masks)
+
+
 def padding_mask(img: np.ndarray, tol: float = 1 / 255, min_pixels: int = 500) -> np.ndarray:
     """The flat wedges left in the corners when an image was rotated before export, dilated by 3 px.
 
     A wedge is a perfectly flat region that contains an image corner and whose value differs from the image's most
     common value (contrast-stretched exports often clip the gel background itself to one flat value reaching the
-    corners, and that is gel, not padding)."""
-    h, w = img.shape
-    mask = np.zeros(img.shape, dtype=bool)
-    if w <= 2 or h <= 2:
-        return mask
-    hist = np.bincount(np.floor(img * 255 + 0.5).astype(np.int64).ravel(), minlength=256)
-    mode = float(np.argmax(hist)) / 255
-    seen = np.zeros(img.shape, dtype=bool)
-    for (y, x) in [(0, 0), (0, w - 1), (h - 1, 0), (h - 1, w - 1)]:
-        if seen[y, x]:
-            continue
-        v = img[y, x]
-        if abs(v - mode) <= 8 / 255:
-            continue   # the background itself, even if flat
-        near = np.abs(img - v) <= tol
-        lab, _ = ndimage.label(near, structure=_CROSS)
-        region = lab == lab[y, x]
-        seen |= region
-        if int(region.sum()) >= min_pixels:
-            mask |= region
-    if mask.any():
-        mask = ndimage.binary_dilation(mask, structure=_CROSS, iterations=3)
-    return mask
+    corners, and that is gel, not padding). And it is cut off by one slanted straight line (_is_wedge): a saturated band that reaches
+    a corner, or a corner of uneven background clipped to white, is image data."""
+    return flat_corners(img, tol, min_pixels)[0]
 
 
-def lookup_table(d: DisplaySettings) -> np.ndarray:
-    """65536-entry map from source value to 8-bit output: every 16-bit level keeps its own entry."""
-    lo, hi = d.black, max(d.white, d.black + 1e-9)
+def lookup_table(d: DisplaySettings, black: Optional[float] = None, white: Optional[float] = None,
+                 invert: bool = False) -> np.ndarray:
+    """65536-entry map from source value to 8-bit output: every 16-bit level keeps its own entry. black and white: the range
+    to map, instead of d's own (a colour channel's), with d's gamma and invert. invert: turned over once more on top of d's."""
+    lo = d.black if black is None else black
+    hi = max(d.white if white is None else white, lo + 1e-9)
     v = (np.arange(65536, dtype=np.float64) / 65535 - lo) / (hi - lo)
     v = np.clip(v, 0, 1)
     if d.gamma != 1:
         v = v ** (1 / d.gamma)
-    if d.invert:
+    if d.invert != invert:
         v = 1 - v
     return np.floor(v * 255 + 0.5).astype(np.uint8)
+
+
+def channel_tables(d: DisplaySettings) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The tables a colour gel's red, green and blue go through: a channel with its own range in d.channels gets a table of its
+    own (with the shared gamma and invert), the others the shared table."""
+    shared = lookup_table(d)
+
+    def table(l) -> np.ndarray:
+        return shared if l is None else lookup_table(d, l.black, l.white, l.invert)
+    return table(d.channels.red), table(d.channels.green), table(d.channels.blue)
 
 
 def render_gray(img: np.ndarray, d: DisplaySettings, crop: Optional[PixelRect] = None) -> np.ndarray:
@@ -442,6 +598,11 @@ def render_gray(img: np.ndarray, d: DisplaySettings, crop: Optional[PixelRect] =
         x1, y1 = min(w, int(np.floor(r.x1 + 0.5))), min(h, int(np.floor(r.y1 + 0.5)))
         img = img[y0:max(y0 + 1, y1), x0:max(x0 + 1, x1)]
     lv = img if img.dtype == np.uint16 else quantized(img)
+    if lv.ndim == 3 and lv.shape[2] == 3 and not d.channels.is_empty:   # a colour gel with a range of its own for a channel
+        out = np.empty(lv.shape, dtype=np.uint8)
+        for c, t in enumerate(channel_tables(d)):
+            out[..., c] = np.take(t, lv[..., c])
+        return out
     table = lookup_table(d)
     if lv.size < (1 << 21):
         return np.take(table, lv)
@@ -483,21 +644,41 @@ class WorkingImage:
         self.rotation = project.effective_rotation
         self.fill_padding_in_figure = project.effective_fill_padding
         img = source.gray.copy()
-        wedges = source.__dict__.get("_wedges")   # the old wedges and the background of the original: the same for every angle
-        if wedges is None:
-            pad = padding_mask(img)
-            wedges = source._wedges = (pad, median_4096(img, ~pad))
-        pad, bg = wedges
+        corners = source.__dict__.get("_wedges")   # the flat corners and the background of the original: the same for every angle
+        if corners is None:
+            pad, lighter, darker = flat_corners(img)
+            surround = pad | lighter | darker if lighter.any() or darker.any() else None
+            corners = source._wedges = (pad, lighter, darker, surround, median_4096(img, ~(pad if surround is None else surround)))
+        pad, lighter, darker, surround, bg = corners
         img[pad] = bg
+        clean = img
+        if surround is not None:
+            clean = img.copy()
+            clean[surround] = bg
+            lighter, darker = pad | lighter, pad | darker
         self._pad0 = pad   # the old wedges of the original, for the figure's pixels (see _processed)
         if abs(self.rotation) > 1e-6:
             img = rotated(img, self.rotation, bg)
             outside = ~rotation_inside(img.shape[0], img.shape[1], self.rotation)   # the corners it uncovered
-            moved = rotated(pad.astype(np.float32), self.rotation, 1.0) > 0.5 if pad.any() else outside
-            pad = outside | moved
-            bg = median_4096(img, ~pad)
-        self.analysis = img
+
+            def moved(mask: np.ndarray) -> np.ndarray:
+                return outside | (rotated(mask.astype(np.float32), self.rotation, 1.0) > 0.5) if mask.any() else outside
+            pad = moved(pad)
+            if surround is not None:
+                clean = rotated(clean, self.rotation, bg)
+                surround, lighter, darker = moved(surround), moved(lighter), moved(darker)
+            else:
+                clean = img
+            bg = median_4096(clean, ~(pad if surround is None else surround))
+        #: the picture with the padding and the empty surround filled: what detection and the Auto range go by
+        self.analysis = clean
+        #: the same with only the padding filled: the scan as it is, for measuring and for bands that reach a corner
+        self.picture = img
         self.padding = pad
+        # what detection and the Auto range leave out: the padding and the surround. Flat and lighter than the background is empty
+        # scanner when bands are dark; when they are light it may be a saturated band, so it stays visible to detection
+        self._surround = pad if surround is None else surround
+        self._lighter, self._darker = (pad, pad) if surround is None else (lighter, darker)
         self.background = float(bg)
         self._levels: dict = {}   # the 16-bit levels of the pixels each display mapping looks up, made once (see levels)
         self.figure_fill = {"background": self.background, "white": 1.0}.get(
@@ -516,15 +697,34 @@ class WorkingImage:
         x0, y0 = int(np.floor(r.x0 + 0.5)), int(np.floor(r.y0 + 0.5))
         x1, y1 = min(self.width, int(np.floor(r.x1 + 0.5))), min(self.height, int(np.floor(r.y1 + 0.5)))
         sub = self.analysis[y0:y1, x0:x1]
-        keep = ~self.padding[y0:y1, x0:x1]
+        keep = ~self._surround[y0:y1, x0:x1]
         vals = sub[keep]
         if vals.size == 0:
             return GelStats((0.0, 1.0), (0.0, 1.0), np.zeros(bins, dtype=np.int64))
         fine = np.bincount((vals * 65535).astype(np.int64), minlength=65536)
+        return self._stats(fine, vals.size, bins)
+
+    def channel_stats(self, channel: int, crop: PixelRect, bins: int = 256) -> Optional[GelStats]:
+        """gel_stats for one channel of a colour gel (0 red, 1 green, 2 blue): that channel's 16-bit levels in the figure's pixels
+        (fill and rotation done) inside crop, padding left out. None for a gray gel."""
+        if not 0 <= channel < 3 or self.source.channels != 3:
+            return None
+        lv = self.levels(color=True)
+        if lv.shape[:2] != (self.height, self.width):
+            return None
+        r = crop.normalized(self.width, self.height)
+        x0, y0 = int(np.floor(r.x0 + 0.5)), int(np.floor(r.y0 + 0.5))
+        x1, y1 = min(self.width, int(np.floor(r.x1 + 0.5))), min(self.height, int(np.floor(r.y1 + 0.5)))
+        vals = lv[y0:y1, x0:x1, channel][~self._surround[y0:y1, x0:x1]]
+        if vals.size == 0:
+            return GelStats((0.0, 1.0), (0.0, 1.0), np.zeros(bins, dtype=np.int64))
+        return self._stats(np.bincount(vals.astype(np.int64), minlength=65536), vals.size, bins)
+
+    def _stats(self, fine: np.ndarray, n: int, bins: int) -> GelStats:
+        """Range, Auto range and a bins-step histogram from a count of every 16-bit level (n pixels in all, at least one)."""
         nz = np.nonzero(fine)[0]
         lo, hi = int(nz[0]), int(nz[-1])
         acc = np.cumsum(fine)
-        n = vals.size
 
         def pct(q):
             idx = np.nonzero(acc > int(n * q / 100))[0]
@@ -545,9 +745,9 @@ class WorkingImage:
         sliver of its range) is scaled up so snapping sees its bands; gels spanning half the scale or more aren't."""
         st = self.gel_stats(PixelRect(0, 0, self.width, self.height), bins=1)
         gain = max(1.0, 0.5 / max(st.auto[1] - st.auto[0], 1e-6))
-        d = (self.background - self.analysis) if bands_dark else (self.analysis - self.background)
+        d = (self.background - self.picture) if bands_dark else (self.picture - self.background)
         out = np.maximum(0, d) * 255 * gain
-        out[self.padding] = 0
+        out[self._lighter if bands_dark else self._darker] = 0
         return out.astype(np.float32)
 
     def _processed(self, color: bool = False, levels: bool = False) -> np.ndarray:
@@ -597,12 +797,28 @@ class WorkingImage:
         return render_gray(self.levels(color=rgb, original=project.strict), project.display)
 
 
+def start_inverted(d: DisplaySettings, source: SourceImage) -> None:
+    """A LI-COR raw scan, which opens as bright bands on a dark background, shown inverted instead: dark bands on light. Any other image
+    is left as it is. bands_dark stays: it says which way round the bands are in the scanner's values, which finding, snapping and
+    measuring read; invert changes only how the gel is drawn."""
+    if source.counts_from_float:
+        d.invert = True
+
+
 def initial_display(w: WorkingImage) -> DisplaySettings:
     """Where brightness & contrast start for a new image, the way ImageJ opens it: the range ImageJ saved in the
-    file, else for 16-bit images their darkest to brightest value, else unchanged."""
+    file, else for 16-bit images their darkest to brightest value, else unchanged. A scan of counts that were stored
+    as floating-point numbers starts at its Auto range instead, with the band polarity taken from the picture."""
     d = DisplaySettings()
     if w.source.imagej_range is not None:
         d.set_range(w.source.imagej_range[0], w.source.imagej_range[1], w.source.scale)
+    elif w.source.counts_from_float:
+        # raw scanner counts: one saturated speck would stretch darkest-to-brightest until the gel is black, so start at
+        # the Auto range, and take the bands as bright when most of the picture (the background) sits at its dark end
+        lo, hi = w.gel_stats(PixelRect(0, 0, w.width, w.height)).auto
+        d.black, d.white = lo, hi
+        middle = percentile_65536(w.analysis, 50)
+        d.bands_dark = middle - lo > hi - middle
     elif w.source.bits > 8:
         lo, hi = w.gel_stats(PixelRect(0, 0, w.width, w.height)).range
         if hi > lo:

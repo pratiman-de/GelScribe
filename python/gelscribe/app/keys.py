@@ -9,10 +9,10 @@ from typing import Callable, Optional
 
 from PySide6.QtCore import QEvent, QKeyCombination, QObject, Qt, Signal
 from PySide6.QtGui import QKeyEvent, QKeySequence
-from PySide6.QtWidgets import (QCheckBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
-                               QPushButton, QScrollArea, QTabWidget, QTextEdit, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
+                               QPushButton, QScrollArea, QSpinBox, QTabWidget, QTextEdit, QVBoxLayout, QWidget)
 
-from . import settings
+from . import DEFAULT_DPI_KEY, DPI_PRESETS, default_export_dpi, new_scans, settings
 from .editors import button, label, text_width
 from .workspace import TOOLS
 
@@ -38,6 +38,7 @@ DEFS: list[tuple[str, str, str, str]] = [
     ("zoomOut", "Zoom Out", "View", "Ctrl+-"),
     ("toggleGuides", "Show or Hide Guides", "View", "Ctrl+'"),
     ("toggleInspector", "Show or Hide Inspector", "View", "Ctrl+Alt+I"),
+    ("toggleFigures", "Show or Hide Figures", "View", "Ctrl+Alt+1"),
     ("brightnessContrast", "Brightness & Contrast…", "View", "Ctrl+Shift+B"),
 ]
 TITLE = {d[0]: d[1] for d in DEFS}
@@ -263,7 +264,7 @@ class Recorder(QPushButton):
 
 
 class SettingsDialog(QDialog):
-    """Edit › Settings…: Shortcuts."""
+    """Edit › Settings…: General (updates, export resolution) and Shortcuts."""
 
     def __init__(self):
         super().__init__()
@@ -288,11 +289,61 @@ class SettingsDialog(QDialog):
         v.addWidget(self.update_check)
         v.addWidget(label("Once a day GelScribe asks GitHub whether a newer release exists and offers a link. It "
                           "sends nothing but that request.", "caption"))
+        v.addSpacing(18)
+        row = QHBoxLayout()
+        row.addWidget(label("PNG and TIFF resolution for new projects"))
+        row.addStretch(1)
+        self.dpi_choice = QComboBox()
+        self.dpi_choice.addItem("Native (gel pixels 1:1)", 0.0)
+        for d in DPI_PRESETS:
+            self.dpi_choice.addItem(f"{int(d)} dpi", d)
+        self.dpi_choice.addItem("Other", -1.0)
+        self.dpi_choice.activated.connect(self._dpi_chosen)
+        row.addWidget(self.dpi_choice)
+        self.dpi_other = QSpinBox()
+        self.dpi_other.setRange(1, 10_000)
+        self.dpi_other.setSuffix(" dpi")
+        self.dpi_other.valueChanged.connect(lambda n: settings().setValue(DEFAULT_DPI_KEY, float(n)))
+        row.addWidget(self.dpi_other)
+        v.addLayout(row)
+        v.addWidget(label("New projects start with this; change it for one project in Export › PNG and TIFF Resolution. "
+                          "Anything but native resamples the gel in PNG and TIFF files, even while Keep original pixels "
+                          "is on, and each file records it. PDF and SVG always keep the gel's pixels.", "caption"))
+        self._load_dpi()
+        v.addSpacing(18)
+        v.addWidget(label("NEW GELS", "section"))
+        self.new_scan_boxes: dict[str, QCheckBox] = {}
+        for key, title, text, is_on in ((new_scans.OVERLAY_KEY, new_scans.OVERLAY_TITLE, new_scans.OVERLAY_HELP, new_scans.adds_overlay),
+                                        (new_scans.INVERT_KEY, new_scans.INVERT_TITLE, new_scans.INVERT_HELP, new_scans.inverts),
+                                        (new_scans.ADJUST_KEY, new_scans.ADJUST_TITLE, new_scans.ADJUST_HELP, new_scans.adjusts_several_gels)):
+            box = QCheckBox(title)
+            box.setChecked(is_on())
+            box.toggled.connect(lambda on, k=key: settings().setValue(k, bool(on)))
+            self.new_scan_boxes[key] = box
+            v.addWidget(box)
+            v.addWidget(label(text, "caption"))
+            v.addSpacing(8)
         v.addStretch(1)
         return page
 
+    def _load_dpi(self):
+        d = default_export_dpi()
+        other = d is not None and d not in DPI_PRESETS
+        self.dpi_choice.setCurrentIndex(self.dpi_choice.count() - 1 if other else self.dpi_choice.findData(d or 0.0))
+        self.dpi_other.blockSignals(True)
+        self.dpi_other.setValue(round(d) if other else 300)
+        self.dpi_other.blockSignals(False)
+        self.dpi_other.setVisible(other)
+
+    def _dpi_chosen(self, i: int):
+        d = self.dpi_choice.itemData(i)
+        other = d < 0
+        self.dpi_other.setVisible(other)
+        settings().setValue(DEFAULT_DPI_KEY, float(self.dpi_other.value()) if other else d)
+
     def showEvent(self, e):
         self.update_check.setChecked(settings().value("updateCheckEnabled", True, type=bool))   # "Don't show this again"
+        self._load_dpi()
         super().showEvent(e)
 
     def _shortcuts(self) -> QWidget:

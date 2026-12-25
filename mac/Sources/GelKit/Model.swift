@@ -58,6 +58,8 @@ public struct GelProject: Codable, Equatable, Sendable {
     /// This image's ladder sizes start again from the top of the list instead of carrying on from the gel above (see
     /// `ladderGroups`). The top gel always starts one, so this only matters when it isn't the top gel.
     public var ownLadder: Bool = false
+    /// Band boxes to measure and how (see `Measurements`). Never part of the figure.
+    public var measure = Measurements()
     /// The colour of the line between stacked gels: black, white, or any #RRGGBB (JSON `"separator"`: `"white"` or `"#ff3300"`,
     /// left out for black).
     public var separatorColor: SeparatorColor = .black
@@ -73,6 +75,14 @@ public struct GelProject: Codable, Equatable, Sendable {
     /// Whether exported files and the Export tab's note carry each gel's file name (JSON `"export_file_names"`, left out when
     /// true). File names can identify samples or people; the SHA-256 fingerprints stay either way.
     public var exportFileNames = true
+    /// The figure's name in a project with several figures (JSON `"figure_name"`, left out when there is none). None reads as
+    /// "Figure N", N its place in the project; see `GelFigureSet.name(ofFigure:)`. Never part of the figure itself.
+    public var figureName: String?
+    /// The gel with the lanes is the other channel of the same scan as the gel whose image is this file (JSON `"same_scan_as"`, left
+    /// out when there is none): the two are linked pixel for pixel (see Links.swift). Set on the gel whose switch was turned on.
+    public var sameScanAs: String?
+    /// Top-level keys of the file this version doesn't know, written back as they were (see `JSONExtra`).
+    public var extra: [String: JSONExtra] = [:]
     /// How thick the line between stacked gels is, in points: its own width when it has one, else the figure's line width.
     public var effectiveSeparatorWidth: Double {
         separatorWidth.flatMap { $0.isFinite ? min(max($0, Self.separatorWidths.lowerBound), Self.separatorWidths.upperBound) : nil }
@@ -102,7 +112,7 @@ public struct GelProject: Codable, Equatable, Sendable {
         self.style = style
     }
 
-    enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case image, strict, title, crop, display, lanes, rows, ladder, annotations, style
         case imageSHA256 = "image_sha256"
         case fillPadding = "fill_padding"
@@ -113,10 +123,15 @@ public struct GelProject: Codable, Equatable, Sendable {
         case separator
         case separatorWidth = "separator_width"
         case exportFileNames = "export_file_names"
+        case measure = "measurements"
+        case figureName = "figure_name"
+        case sameScanAs = "same_scan_as"
     }
+    private static let knownKeys = Set(CodingKeys.allCases.map(\.rawValue))
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        extra = JSONExtra.unknown(in: decoder, known: Self.knownKeys)
         image = try c.decodeIfPresent(String.self, forKey: .image) ?? ""
         imageSHA256 = try c.decodeIfPresent(String.self, forKey: .imageSHA256)
         strict = try c.decodeIfPresent(Bool.self, forKey: .strict) ?? true
@@ -143,6 +158,10 @@ public struct GelProject: Codable, Equatable, Sendable {
         separatorColor = (try? c.decodeIfPresent(String.self, forKey: .separator)).flatMap { SeparatorColor(parsing: $0) } ?? .black
         separatorWidth = (try? c.decodeIfPresent(Double.self, forKey: .separatorWidth)) ?? nil
         exportFileNames = try c.decodeIfPresent(Bool.self, forKey: .exportFileNames) ?? true   // (not a yes or no: the project is refused, as for any other switch)
+        measure = (try? c.decodeIfPresent(Measurements.self, forKey: .measure)) ?? Measurements()
+        figureName = Self.cleanFigureName((try? c.decodeIfPresent(String.self, forKey: .figureName)) ?? nil)
+        sameScanAs = ((try? c.decodeIfPresent(String.self, forKey: .sameScanAs)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }   // lenient: anything else is none
+        measure.boxes.removeAll { b in b.strip.map { $0 < 1 || $0 > strips.count } ?? false }   // a box on a gel that isn't there
         sanitize()   // a damaged or hand-edited file loads with sane numbers instead of crashing a render later
     }
 
@@ -174,6 +193,17 @@ public struct GelProject: Codable, Equatable, Sendable {
         if separatorColor != .black { try c.encode(separatorColor.name, forKey: .separator) }
         try c.encodeIfPresent(separatorWidth, forKey: .separatorWidth)
         if !exportFileNames { try c.encode(false, forKey: .exportFileNames) }
+        if !measure.isDefault { try c.encode(measure, forKey: .measure) }
+        try c.encodeIfPresent(figureName, forKey: .figureName)
+        try c.encodeIfPresent(sameScanAs, forKey: .sameScanAs)
+        try JSONExtra.write(extra, to: encoder)
+    }
+
+    /// A figure name as kept: one line, spaces trimmed, at most 200 characters; nil when nothing is left (the default name).
+    public static func cleanFigureName(_ name: String?) -> String? {
+        guard let name else { return nil }
+        let one = name.withoutControls(lineBreak: " ").components(separatedBy: .newlines).joined(separator: " ").trimmingCharacters(in: .whitespaces)
+        return one.isEmpty ? nil : String(one.prefix(200))
     }
 
     /// The lanes in the figure: the lanes gel's, or side by side all gels' together, numbered continuously from the left.
@@ -309,11 +339,15 @@ public struct DisplaySettings: Codable, Equatable, Sendable {
     /// Bands are darker than background (stained gels, inverted fluorescence exports). False for bright bands.
     public var bandsDark: Bool
 
+    /// A colour gel's own black and white for each of its channels (JSON `"channels"`, left out when no channel has its own). A
+    /// channel without an entry uses `black` and `white`; `gamma` and `invert` are shared. Gray gels ignore it.
+    public var channels = DisplayChannels()
+
     public init(black: Double = 0, white: Double = 1, gamma: Double = 1, invert: Bool = false, bandsDark: Bool = true) {
         self.black = black; self.white = white; self.gamma = gamma; self.invert = invert; self.bandsDark = bandsDark
     }
 
-    enum CodingKeys: String, CodingKey { case black, white, gamma, invert, bandsDark = "bands_dark" }
+    enum CodingKeys: String, CodingKey { case black, white, gamma, invert, channels, bandsDark = "bands_dark" }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         black = try c.decodeIfPresent(Double.self, forKey: .black) ?? 0
@@ -321,6 +355,69 @@ public struct DisplaySettings: Codable, Equatable, Sendable {
         gamma = try c.decodeIfPresent(Double.self, forKey: .gamma) ?? 1
         invert = try c.decodeIfPresent(Bool.self, forKey: .invert) ?? false
         bandsDark = try c.decodeIfPresent(Bool.self, forKey: .bandsDark) ?? true
+        // newer than the rest: anything it can't read is no channel levels, never a project that won't open
+        channels = ((try? c.decodeIfPresent(DisplayChannels.self, forKey: .channels)) ?? nil) ?? DisplayChannels()
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(black, forKey: .black)
+        try c.encode(white, forKey: .white)
+        try c.encode(gamma, forKey: .gamma)
+        try c.encode(invert, forKey: .invert)
+        try c.encode(bandsDark, forKey: .bandsDark)
+        if !channels.isEmpty { try c.encode(channels, forKey: .channels) }
+    }
+}
+
+/// One colour channel's display range, on the 0...1 scale of the source's full range like `DisplaySettings.black` and `white`.
+public struct ChannelLevels: Codable, Equatable, Sendable {
+    public var black: Double
+    public var white: Double
+    /// This channel is drawn the other way round, on top of the gel's own `invert` (JSON `"invert": true`, left out when false): an
+    /// overlay of a scan with dark bands on light, so that its bands are bright in their colour (see `GelPackage.addOverlay`).
+    public var invert = false
+    public init(black: Double, white: Double, invert: Bool = false) { self.black = black; self.white = white; self.invert = invert }
+
+    enum CodingKeys: String, CodingKey { case black, white, invert }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        black = try c.decode(Double.self, forKey: .black)
+        white = try c.decode(Double.self, forKey: .white)
+        invert = ((try? c.decodeIfPresent(Bool.self, forKey: .invert)) ?? nil) ?? false
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(black, forKey: .black)
+        try c.encode(white, forKey: .white)
+        if invert { try c.encode(true, forKey: .invert) }
+    }
+}
+
+/// The colour channels that have their own display range (JSON `"channels": {"red": {"black": …, "white": …}, …}`).
+public struct DisplayChannels: Codable, Equatable, Sendable {
+    public var red: ChannelLevels?
+    public var green: ChannelLevels?
+    public var blue: ChannelLevels?
+
+    public init(red: ChannelLevels? = nil, green: ChannelLevels? = nil, blue: ChannelLevels? = nil) {
+        self.red = red; self.green = green; self.blue = blue
+    }
+    /// No channel has its own range: the colour gel is mapped as it always was.
+    public var isEmpty: Bool { red == nil && green == nil && blue == nil }
+
+    enum CodingKeys: String, CodingKey { case red, green, blue }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // an entry that can't be read is left out, so that channel uses the shared range
+        red = (try? c.decodeIfPresent(ChannelLevels.self, forKey: .red)) ?? nil
+        green = (try? c.decodeIfPresent(ChannelLevels.self, forKey: .green)) ?? nil
+        blue = (try? c.decodeIfPresent(ChannelLevels.self, forKey: .blue)) ?? nil
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(red, forKey: .red)
+        try c.encodeIfPresent(green, forKey: .green)
+        try c.encodeIfPresent(blue, forKey: .blue)
     }
 }
 
@@ -657,6 +754,15 @@ public struct GelStrip: Codable, Equatable, Sendable, Identifiable {
     /// This gel's own lanes, in its own pixels, used when the gels sit side by side (JSON `"lanes"`, left out when it has none). Kept
     /// in the file, unused, while the gels are stacked top to bottom.
     public var lanes: Lanes?
+    /// Set on a gel GelScribe made itself from two gray scans (`GelPackage.addOverlay`): which files went into its red and green
+    /// channels (JSON `"overlay"`, left out for any other gel). Information only: the gel has its own file, so taking out or moving
+    /// the scans it was made from changes nothing about it.
+    public var overlay: OverlaySource?
+    /// This gel is the other channel of the same scan as the gel whose image is this file (JSON `"same_scan_as"`, left out when there
+    /// is none): two gray scans of one membrane on one pixel grid, linked pixel for pixel (see Links.swift).
+    public var sameScanAs: String?
+    /// Keys of this gel in the file that this version doesn't know, written back as they were (see `JSONExtra`).
+    public var extra: [String: JSONExtra] = [:]
 
     public init(image: String, imageSHA256: String? = nil, turn: Int = 0, rotateDeg: Double = 0,
                 display: DisplaySettings = .init(), top: Double? = nil, bottom: Double? = nil, left: Double? = nil, right: Double? = nil,
@@ -667,12 +773,14 @@ public struct GelStrip: Codable, Equatable, Sendable, Identifiable {
         self.ownLadder = ownLadder; self.strict = strict
     }
 
-    enum CodingKeys: String, CodingKey {
-        case image, turn, flip, display, top, bottom, left, right, shift, scale, strict, lanes
-        case imageSHA256 = "image_sha256", rotateDeg = "rotate_deg", ownLadder = "own_ladder"
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case image, turn, flip, display, top, bottom, left, right, shift, scale, strict, lanes, overlay
+        case imageSHA256 = "image_sha256", rotateDeg = "rotate_deg", ownLadder = "own_ladder", sameScanAs = "same_scan_as"
     }
+    private static let knownKeys = Set(CodingKeys.allCases.map(\.rawValue))
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        extra = JSONExtra.unknown(in: decoder, known: Self.knownKeys)
         image = try c.decode(String.self, forKey: .image)
         imageSHA256 = try c.decodeIfPresent(String.self, forKey: .imageSHA256)
         turn = ((try c.decodeIfPresent(Int.self, forKey: .turn) ?? 0) % 4 + 4) % 4
@@ -688,6 +796,8 @@ public struct GelStrip: Codable, Equatable, Sendable, Identifiable {
         ownLadder = try c.decodeIfPresent(Bool.self, forKey: .ownLadder) ?? false
         strict = try c.decodeIfPresent(Bool.self, forKey: .strict)
         lanes = try c.decodeIfPresent(Lanes.self, forKey: .lanes)
+        overlay = (try? c.decodeIfPresent(OverlaySource.self, forKey: .overlay)) ?? nil   // a record that can't be read is none
+        sameScanAs = ((try? c.decodeIfPresent(String.self, forKey: .sameScanAs)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
     }
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -706,12 +816,49 @@ public struct GelStrip: Codable, Equatable, Sendable, Identifiable {
         if ownLadder { try c.encode(true, forKey: .ownLadder) }
         try c.encodeIfPresent(strict, forKey: .strict)
         try c.encodeIfPresent(lanes, forKey: .lanes)
+        try c.encodeIfPresent(overlay, forKey: .overlay)
+        try c.encodeIfPresent(sameScanAs, forKey: .sameScanAs)
+        try JSONExtra.write(extra, to: encoder)
     }
     public static func == (a: GelStrip, b: GelStrip) -> Bool {
         a.image == b.image && a.imageSHA256 == b.imageSHA256 && a.turn == b.turn && a.flip == b.flip && a.rotateDeg == b.rotateDeg &&
             a.display == b.display && a.top == b.top && a.bottom == b.bottom && a.left == b.left && a.right == b.right &&
             a.shift == b.shift && a.scale == b.scale &&
-            a.ownLadder == b.ownLadder && a.strict == b.strict && a.lanes == b.lanes
+            a.ownLadder == b.ownLadder && a.strict == b.strict && a.lanes == b.lanes && a.overlay == b.overlay && a.sameScanAs == b.sameScanAs &&
+            a.extra == b.extra
+    }
+}
+
+/// Where an overlay gel's two channels came from: the file names the two gels had in the project and the SHA-256 of each file.
+public struct OverlaySource: Codable, Equatable, Sendable {
+    public var red: String
+    public var green: String
+    public var redSHA256: String?
+    public var greenSHA256: String?
+    /// The overlay and the two gels it was made from share their turn, flip, rotation and crop (and, stacked, their shift and
+    /// stretch): see Links.swift. JSON `"linked": true`, left out when false, so an overlay made before this existed stays unlinked.
+    /// One made now is linked unless said otherwise.
+    public var linked: Bool
+
+    public init(red: String, green: String, redSHA256: String? = nil, greenSHA256: String? = nil, linked: Bool = true) {
+        self.red = red; self.green = green; self.redSHA256 = redSHA256; self.greenSHA256 = greenSHA256; self.linked = linked
+    }
+    enum CodingKeys: String, CodingKey { case red, green, linked, redSHA256 = "red_sha256", greenSHA256 = "green_sha256" }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        red = try c.decode(String.self, forKey: .red)
+        green = try c.decode(String.self, forKey: .green)
+        redSHA256 = (try? c.decodeIfPresent(String.self, forKey: .redSHA256)) ?? nil
+        greenSHA256 = (try? c.decodeIfPresent(String.self, forKey: .greenSHA256)) ?? nil
+        linked = ((try? c.decodeIfPresent(Bool.self, forKey: .linked)) ?? nil) ?? false   // anything but true is unlinked
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(red, forKey: .red)
+        try c.encode(green, forKey: .green)
+        try c.encodeIfPresent(redSHA256, forKey: .redSHA256)
+        try c.encodeIfPresent(greenSHA256, forKey: .greenSHA256)
+        if linked { try c.encode(true, forKey: .linked) }
     }
 }
 
@@ -745,9 +892,12 @@ extension GelProject {
 
     // MARK: ladder groups
 
-    /// Whether gel `strip` (nil = the one with the lanes) is marked as having its own ladder.
-    public func hasOwnLadder(_ strip: Int?) -> Bool {
-        if isSideBySide { return true }   // every gel next to another has a ladder of its own
+    /// Whether gel `strip` (nil = the one with the lanes) has its own ladder: it is marked so, sits next to other gels, or is linked
+    /// (linked gels show one and the same ladder, so each one's sizes start from the top of the list, whichever is above).
+    public func hasOwnLadder(_ strip: Int?) -> Bool { hasOwnLadder(strip, linked: linkedGels) }
+
+    private func hasOwnLadder(_ strip: Int?, linked: Set<Int>) -> Bool {
+        if isSideBySide || linked.contains(strip ?? 0) { return true }
         guard let k = strip else { return ownLadder }
         return k >= 1 && k <= strips.count && strips[k - 1].ownLadder
     }
@@ -756,8 +906,9 @@ extension GelProject {
     /// first group and every gel with its own ladder starts another; the gels in between carry their group's sizes on.
     private var groupByPosition: [Int] {
         var out: [Int] = [], g = -1
+        let linked = linkedGels
         for (i, s) in stackOrder.enumerated() {
-            if i == 0 || hasOwnLadder(s) { g += 1 }
+            if i == 0 || hasOwnLadder(s, linked: linked) { g += 1 }
             out.append(g)
         }
         return out
@@ -766,8 +917,9 @@ extension GelProject {
     /// The gels top to bottom, split into the groups that share one ladder (see `ladderGroup(of:)`).
     public var ladderGroups: [[Int?]] {
         var groups: [[Int?]] = []
+        let linked = linkedGels
         for (i, s) in stackOrder.enumerated() {
-            if i == 0 || hasOwnLadder(s) { groups.append([s]) } else { groups[groups.count - 1].append(s) }
+            if i == 0 || hasOwnLadder(s, linked: linked) { groups.append([s]) } else { groups[groups.count - 1].append(s) }
         }
         return groups
     }
@@ -797,7 +949,12 @@ extension GelProject {
 
     /// Ladder sizes from the top down through the gels (a guess, marked `auto`). Every ladder group starts again from the
     /// top of `sizes`, and ticks that a crop hides keep the size they had.
-    public mutating func assignLadder(sizes: [Double]) {
+    public mutating func assignLadder(sizes: [Double]) { assignLadder(sizes: sizes, from: 0) }
+
+    /// `assignLadder(sizes:)` for the gel at place `first` (from 0 at the top) and the ones that carry its ladder on; 0 also does every
+    /// group below. Gels above it in its group keep their sizes, and it goes on after the last of those in the list, so a band left
+    /// out of them stays left out.
+    mutating func assignLadder(sizes: [Double], from first: Int) {
         guard var l = ladder else { return }
         let by = groupByPosition, m = mainSlot
         l.bands.sort { stackKey($0.strip, $0.y) < stackKey($1.strip, $1.y) }
@@ -805,9 +962,13 @@ extension GelProject {
         for i in l.bands.indices {
             let b = l.bands[i]
             guard isInFigure(strip: b.strip, y: b.y) else { continue }
-            if b.ignore { l.bands[i].size = nil; l.bands[i].auto = false; continue }
-            let g = by[min(Self.position(of: b.strip, mainSlot: m), by.count - 1)]
+            let at = min(Self.position(of: b.strip, mainSlot: m), by.count - 1), g = by[at]
             let n = used[g]
+            if first > 0, at < first || g != by[min(first, by.count - 1)] {   // not one of the gels to do
+                if !b.ignore { used[g] = max(n + 1, b.size.flatMap { sizes.firstIndex(of: $0) }.map { $0 + 1 } ?? 0) }
+                continue
+            }
+            if b.ignore { l.bands[i].size = nil; l.bands[i].auto = false; continue }
             used[g] += 1
             l.bands[i].size = n < sizes.count ? sizes[n] : nil
             l.bands[i].auto = l.bands[i].size != nil

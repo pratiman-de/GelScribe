@@ -28,7 +28,7 @@ public enum FigureRole: Sendable, Hashable {
     case annotation(Int)
 }
 
-public struct FigureText: Sendable {
+public struct FigureText: Sendable, Equatable {
     public var string: String
     public var font: FontSpec
     /// Baseline anchor, points, y down.
@@ -96,12 +96,12 @@ public enum TextAnchor: Sendable {
     case middle
 }
 
-public struct FigureLine: Sendable {
+public struct FigureLine: Sendable, Equatable {
     public var points: [CGPoint]
     public var width: Double
 }
 
-public struct FigureLayout: Sendable {
+public struct FigureLayout: Sendable, Equatable {
     public var size: CGSize
     /// Where the cropped gel image goes, points, y down.
     public var gelRect: CGRect
@@ -157,9 +157,9 @@ public enum Typesetter {
     }
 
     /// Baseline to baseline within one label.
-    public static func lineHeight(_ f: FontSpec) -> Double {
-        let m = metrics(f)
-        return m.ascent + m.descent + max(m.leading, 0.03 * f.size)
+    public static func lineHeight(_ f: FontSpec) -> Double { lineHeight(f, metrics(f)) }
+    static func lineHeight(_ f: FontSpec, _ m: Metrics) -> Double {
+        m.ascent + m.descent + max(m.leading, 0.03 * f.size)
     }
 }
 
@@ -198,17 +198,27 @@ public enum FigureLayoutEngine {
         let across = stack?.sideBySide == true ? stack.map { p.figureLanes(stack: $0) } : nil
         func laneX(_ n: Int) -> Double? {
             if let across { return n >= 1 && n <= across.centers.count ? across.centers[n - 1].map(X) : nil }
-            guard n >= 1, n <= centers.count else { return nil }
-            let c = centers[n - 1]
+            // the gel with the lanes on its own, from a side-by-side figure: its lanes keep the numbers they have there
+            guard let slot = p.laneSlot(n), slot.gel == nil else { return nil }
+            let c = centers[slot.lane - 1]
             return (c >= crop.x0 && c <= crop.x1) ? X(c) : nil
         }
         let laneHalf = (across?.width ?? p.lanes.width) * s / 2
 
+        // making a font is most of a layout's time, and the labels of a figure share a few
+        var known: [FontSpec: Typesetter.Metrics] = [:]
+        func metrics(_ f: FontSpec) -> Typesetter.Metrics {
+            if let m = known[f] { return m }
+            let m = Typesetter.metrics(f)
+            known[f] = m
+            return m
+        }
+
         func text(_ str: String, _ f: FontSpec, at o: CGPoint, align: TextAlign, rotation: Double = 0,
                   role: FigureRole, anchor: TextAnchor = .bottom) -> FigureText {
             let lines = str.components(separatedBy: "\n")
-            let m = Typesetter.metrics(f)
-            let lh = Typesetter.lineHeight(f)
+            let m = metrics(f)
+            let lh = Typesetter.lineHeight(f, m)
             let first = -Double(lines.count - 1) * lh * (anchor == .bottom ? 1 : 0.5)
             // local (y-down) box of every line relative to origin, then rotate CCW on screen
             var corners: [CGPoint] = []
@@ -254,7 +264,7 @@ public enum FigureLayoutEngine {
             /// the block centred on that line. The label then goes up or down so its lowest point is exactly on `bottom`, where
             /// horizontal labels' descenders end, so the gap above the gel (or above a group's underline) is the usual one.
             func turned(_ lab: String, _ f: FontSpec, over x: Double, bottom: Double, role: FigureRole) -> FigureText {
-                let halfCap = Typesetter.metrics(f).capHeight / 2
+                let halfCap = metrics(f).capHeight / 2
                 let w = lab.components(separatedBy: "\n").map { Typesetter.width($0, f) }.max() ?? 0
                 let along = sn > 1e-9 ? 0 : sn < -1e-9 ? w : w / 2
                 // the middle line's point `along` the text: O + along (cos t, -sin t) - (c/2)(sin t, cos t), over x
@@ -292,7 +302,11 @@ public enum FigureLayoutEngine {
                 rowHeight += rise
                 var highest = 0.0   // as for lane labels
                 for (gi, g) in row.groups.enumerated() {
-                    guard let lo = laneX(g.first), let hi = laneX(g.last) else { continue }
+                    // over the lanes of the group that show: a crop, or one gel on its own, may leave some out. A group that names a
+                    // lane there isn't any more (fewer dividers now) isn't drawn, as ever.
+                    guard g.last <= p.laneCount else { continue }
+                    let shown = (g.first...g.last).compactMap(laneX)
+                    guard let lo = shown.first, let hi = shown.last else { continue }
                     if row.underline {   // flat under the span, whatever the angle of the text
                         let inset = laneHalf * (1 - 2 * st.groupLineInset)
                         let ly = -(yAbove + 1.2)
@@ -350,7 +364,7 @@ public enum FigureLayoutEngine {
             let dir: Double = right ? 1 : -1
             let marks = ladder.bands.enumerated()
                 .compactMap { e -> (offset: Int, element: LadderBand, fy: Double)? in
-                    guard !e.element.ignore, e.element.size != nil, p.isLadderLabelGel(e.element.strip), let fy = figureY(e.element.strip, e.element.y) else { return nil }
+                    guard !e.element.ignore, e.element.size != nil, p.isLadderLabelGel(e.element.strip, among: stack?.pieces.map(\.strip)), let fy = figureY(e.element.strip, e.element.y) else { return nil }
                     return (e.offset, e.element, fy)
                 }
                 .sorted { $0.fy < $1.fy }
@@ -510,5 +524,118 @@ public enum FigureLayoutEngine {
             }
         }
         return clusters.flatMap { c in (0..<c.n).map { c.start + Double($0) * sep } }
+    }
+}
+
+// MARK: - checks on a finished layout
+
+/// Labels of one row that run into each other in the figure, and what helps.
+public enum LaneLabelOverlap: Sendable, Equatable {
+    /// Standing the lane labels at 45° clears it.
+    case turn
+    /// It doesn't: the labels have to be shorter, or the gel wider.
+    case shorten
+}
+
+extension FigureLayout {
+    /// Whether two lane labels of one row, or two group labels of one row, are drawn over each other. The ink of each line of text is
+    /// compared, at its size and angle, and has to overlap by half a point both ways, so labels that only come close don't count.
+    public var laneLabelsOverlap: Bool {
+        var rows: [Int: [FigureText]] = [:]
+        for t in texts {
+            switch t.role {
+            case .laneLabel(let row, _), .groupLabel(let row, _): rows[row, default: []].append(t)
+            default: break
+            }
+        }
+        return rows.values.contains { labels in
+            var ink = [[CGRect]?](repeating: nil, count: labels.count)   // measured only for labels whose bounds meet
+            for i in labels.indices {
+                for j in labels.indices[(i + 1)...] where labels[i].bounds.intersects(labels[j].bounds) {
+                    let a = ink[i] ?? labels[i].inkAlongText, b = ink[j] ?? labels[j].inkAlongText
+                    ink[i] = a; ink[j] = b
+                    if a.contains(where: { r in b.contains { Self.meet(r, $0) } }) { return true }
+                }
+            }
+            return false
+        }
+    }
+
+    private static func meet(_ a: CGRect, _ b: CGRect) -> Bool {
+        let both = a.intersection(b)
+        guard !both.isNull else { return false }
+        // a minus sign is less than half a point thick: half of it is enough
+        return both.width > min(0.5, min(a.width, b.width) / 2) && both.height > min(0.5, min(a.height, b.height) / 2)
+    }
+}
+
+extension FigureText {
+    /// The ink of each line of the text as a rectangle in axes turned with the text (x along it, y down from it, the figure's origin
+    /// at 0): texts at the same angle, as a row's labels are, can be compared there. Lines without ink are left out.
+    var inkAlongText: [CGRect] {
+        let t = rotation * .pi / 180
+        let u0 = origin.x * cos(t) - origin.y * sin(t), v0 = origin.x * sin(t) + origin.y * cos(t)
+        return lines.enumerated().compactMap { k, s in
+            let line = Typesetter.line(s, font)
+            let b = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+            guard !b.isNull, !b.isInfinite, b.width > 0, b.height > 0 else { return nil }
+            let w = CTLineGetTypographicBounds(line, nil, nil, nil)
+            let dx = align == .left ? 0 : align == .center ? -w / 2 : -w
+            return CGRect(x: u0 + dx + b.minX, y: v0 + firstBaseline + Double(k) * lineHeight - b.maxY, width: b.width, height: b.height)
+        }
+    }
+}
+
+extension GelProject {
+    /// Whether `layout` (this project's figure, or one gel of it) has labels of one row drawn over each other, and whether standing the
+    /// lane labels at 45° clears that. Nil when none are. `imageWidth`, `imageHeight` and `stack`: what `layout` was made with.
+    public func laneLabelOverlap(in layout: FigureLayout, imageWidth: Int, imageHeight: Int, stack: StackGeometry? = nil) -> LaneLabelOverlap? {
+        guard layout.laneLabelsOverlap else { return nil }
+        var turned = self
+        guard GelOps.setLabelAngle(&turned, 45), turned.rows != rows else { return .shorten }
+        let after = FigureLayoutEngine.layout(turned, imageWidth: imageWidth, imageHeight: imageHeight, stack: stack)
+        return after.laneLabelsOverlap ? .shorten : .turn
+    }
+
+    /// How many ladder sizes printed in `layout` (this project's figure, or one gel of it) nobody has confirmed yet.
+    public func guessedLadderSizes(in layout: FigureLayout) -> Int {
+        guard let bands = ladder?.bands, bands.contains(where: { $0.auto }) else { return 0 }
+        return layout.texts.filter { t in
+            if case .ladderLabel(let i) = t.role { return bands.indices.contains(i) && bands[i].auto }
+            return false
+        }.count
+    }
+}
+
+extension FigureLayoutEngine {
+    /// The gel width (`style.gelWidthIn`, inches) in `range` that makes the page `target` points wide. `pageWidth` gives the page's
+    /// width at a gel width. Labels and margins keep their size and the page is a whole number of gel pixels, so it is searched for:
+    /// the page grows smoothly with the gel and only ever drops at a step (a pixel fewer in a margin), so between a width that is too
+    /// narrow and one that is too wide there is one that fits. When none fits, the width that comes closest.
+    public static func gelWidth(forPageWidth target: Double, in range: ClosedRange<Double>, pageWidth: (Double) -> Double) -> Double {
+        var best = (width: range.lowerBound, off: Double.infinity)
+        func off(_ w: Double) -> Double {
+            let d = pageWidth(w) - target
+            if abs(d) < best.off { best = (w, abs(d)) }
+            return d
+        }
+        var lo = range.lowerBound, hi = range.upperBound
+        if off(lo) > 0 {   // too wide at the narrowest: a little more gel can still take less room (ladder sizes that needn't spread)
+            var w = lo
+            repeat { w += 0.05 } while w < hi && w * 72 < target && off(w) > 0
+            guard w < hi, w * 72 < target else { return best.width }
+            lo = w
+        }
+        guard off(hi) > 0 else { return best.width }
+        for _ in 0..<60 where best.off > 0.002 {
+            let mid = (lo + hi) / 2
+            if off(mid) > 0 { hi = mid } else { lo = mid }
+        }
+        // as few decimals as do, for the project file
+        for places in [100.0, 1000, 10000] {
+            let w = (best.width * places).rounded() / places
+            if range.contains(w), abs(pageWidth(w) - target) < 0.05 { return w }
+        }
+        return best.width
     }
 }

@@ -58,3 +58,11 @@ Name: "{autodesktop}\GelScribe"; Filename: "{app}\GelScribe.exe"; Tasks: desktop
 
 [Run]
 Filename: "{app}\GelScribe.exe"; Description: "{cm:LaunchProgram,GelScribe}"; Flags: nowait postinstall skipifsilent
+; an update started from GelScribe itself (its silent installer gets /UPDATE=1) opens GelScribe again
+Filename: "{app}\GelScribe.exe"; Flags: nowait skipifnotsilent runasoriginaluser; Check: FromUpdater
+
+[Code]
+function FromUpdater: Boolean;
+begin
+  Result := ExpandConstant('{param:UPDATE|0}') = '1';
+end;

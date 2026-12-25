@@ -21,7 +21,7 @@ here=$(cd "$(dirname "$self")" && pwd -P) || exit 1
 
 mode=app
 case ${1-} in
-    new|edit|render|detect|presets|verify|help|-h|--help|--version) mode=cli ;;
+    new|edit|render|detect|presets|verify|figures|help|-h|--help|--version) mode=cli ;;
 esac
 
 say() { printf '%s\n' "$*" >&2; }

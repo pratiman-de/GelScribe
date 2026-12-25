@@ -32,11 +32,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var titleBarMonitor: Any?
 
-    /// Files sent from outside (Finder's Open With, the Dock icon, `open -a`): an image starts a new project, like
+    /// Files sent from outside (Finder's Open With, the Dock icon, `open -a`): an image or a LI-COR zip starts a new project, like
     /// dropping it on a new window; anything else goes to the document controller as usual.
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
-            if ImageOpener.isImage(url) {
+            if ImageOpener.isImage(url) || ImageOpener.isZip(url) {
                 ImageOpener.shared.open(url)
             } else {
                 NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, error in
@@ -56,7 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        UpdateNotice.shared.checkOnLaunch()   // background, at most once a day, silent unless a newer release exists
+        AppUpdates.shared.start()   // checks once a day in the background, silent unless a newer release exists
         Task { await LLMAccess.shared.apply() }   // only listens if the user turned LLM access on
         // double-clicking an empty part of a document window's title bar fills the screen (not full-screen mode);
         // doing it again puts the window back as it was
@@ -88,7 +88,7 @@ final class SettingsNavigation {
     var tab = LaunchOptions.shared.value("--settings").flatMap { ["shortcuts", "llm", "general"].contains($0) ? $0 : nil } ?? "shortcuts"
 }
 
-/// Settings: general (updates), keyboard shortcuts, then LLM access.
+/// Settings: general (updates, export resolution), keyboard shortcuts, then LLM access.
 struct SettingsTabs: View {
     @Bindable private var nav = SettingsNavigation.shared
     var body: some View {
@@ -110,6 +110,10 @@ final class ImageOpener {
         (try? url.resourceValues(forKeys: [.contentTypeKey]))?.contentType?.conforms(to: .image) == true
     }
 
+    static func isZip(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.contentTypeKey]))?.contentType?.conforms(to: .zip) == true
+    }
+
     /// SwiftUI's new-document action, from the menu bar commands. Images that arrived before it (at launch) open now.
     func ready(_ action: NewDocumentAction) {
         guard newDocument == nil else { return }
@@ -122,8 +126,15 @@ final class ImageOpener {
     func open(_ url: URL) {
         guard let newDocument else { waiting.append(url); return }
         do {
-            let pkg = try GelPackage.create(imageURL: url)
-            newDocument { GelDocument(package: pkg) }
+            let data = try Data(contentsOf: url)
+            if ZipReader.isZip(data) {   // a LI-COR zip: its first channel, the other offered once the window is up
+                let made = try Workspace.packageFromZip(data, name: url.lastPathComponent)
+                newDocument { GelDocument(package: made.package, zipChannel: made.other) }
+                return
+            }
+            let pkg = ExportDefault.applied(try GelPackage.create(imageData: data, imageName: url.lastPathComponent,
+                                                                  invertRawScan: NewScanSettings.invertsNewScans()))
+            newDocument { GelDocument(package: pkg, openedFrom: url) }
         } catch {
             NSAlert(error: error).runModal()
         }

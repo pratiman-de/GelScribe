@@ -17,7 +17,7 @@ def startup_failed(e: BaseException) -> int:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] in ("new", "edit", "render", "detect", "presets", "verify", "help", "-h",
+    if len(sys.argv) > 1 and sys.argv[1] in ("new", "edit", "render", "detect", "presets", "verify", "figures", "help", "-h",
                                              "--help", "--version"):
         from gelscribe.cli import main   # python -m gelscribe render blot.gelscribe … is the command-line tool
         sys.exit(main(sys.argv[1:]))

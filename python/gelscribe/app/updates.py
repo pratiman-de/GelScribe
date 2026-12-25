@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QDialog, QHBoxLayout, QVBoxLayout, QWidget
 
 from .. import __version__
 from ..core import updates
-from . import dialogs
+from . import dialogs, win_updates
 from .editors import button, label, text_width
 
 
@@ -93,8 +93,22 @@ class UpdateController(QObject):
         self.checker.finished.connect(self._done)
         self.notice: Optional[UpdateNotice] = None
         self.alert: Optional[dialogs.MessageDialog] = None
+        self.installer: Optional[win_updates.WinUpdates] = None
 
-    # the two stored values: "updateCheckEnabled" and "lastUpdateCheck" (seconds since 1970)
+    def start(self, can_close: Callable[[], bool], close: Callable[[], object]):
+        """On launch, once a window is up. An installed copy on Windows gets an updater that can install."""
+        self.installer = win_updates.start(can_close, close)
+        if self.installer is not None:
+            self.installer.answered.connect(self._checked)
+        self.check()
+
+    def stop(self):
+        """GelScribe is closing."""
+        if self.installer is not None:
+            self.installer.stop()
+            self.installer = None
+
+    # the stored values: "updateCheckEnabled", "lastUpdateCheck" (seconds since 1970) and "lastUpdateCheckBy" (the version that did it)
     def enabled(self) -> bool:
         return self.settings.value("updateCheckEnabled", True, type=bool)
 
@@ -102,6 +116,9 @@ class UpdateController(QObject):
         self.settings.setValue("updateCheckEnabled", bool(on))
 
     def last_check(self) -> Optional[float]:
+        """When this version last checked. None when it hasn't: one that has just been installed checks at once."""
+        if self.settings.value("lastUpdateCheckBy", None) != __version__:
+            return None
         v = self.settings.value("lastUpdateCheck", None)
         try:
             return float(v) if v not in (None, "") else None
@@ -112,12 +129,19 @@ class UpdateController(QObject):
         """On launch (manual=False) only when it is on and a day has passed. Returns whether a check started."""
         if not updates.due(self.enabled(), self.last_check(), time.time() if now is None else now, manual):
             return False
-        self.checker.start(manual)
+        if self.installer is not None:
+            self.installer.check(manual)
+        else:
+            self.checker.start(manual)
         return True
+
+    def _checked(self):
+        self.settings.setValue("lastUpdateCheck", time.time())
+        self.settings.setValue("lastUpdateCheckBy", __version__)
 
     def _done(self, result: updates.Result, manual: bool):
         if result.status != "error":
-            self.settings.setValue("lastUpdateCheck", time.time())
+            self._checked()
         if result.status == "newer" and result.release is not None:
             self.show_notice(result.release)
         elif manual:

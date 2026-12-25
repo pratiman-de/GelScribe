@@ -32,11 +32,19 @@ if WIN:
 
 # every file the package reads from disk next to its modules
 RES = "gelscribe/app/resources"
+if WIN:   # the updater of an installed copy (app/win_updates.py)
+    extra_binaries.append((str(ROOT / "build" / "WinSparkle.dll"), "."))
 datas = [
     (str(ROOT / "gelscribe" / "core" / "ladders.json"), "gelscribe/core"),   # core/ladders.py
     (str(ROOT / "gelscribe" / "app" / "resources" / "icon.ico"), RES),        # app/window.py (the window icon)
     (str(ROOT / "gelscribe" / "app" / "resources" / "icon.png"), RES),
 ]
+
+if WIN:
+    datas.append((str(ROOT / "build" / "WinSparkle-LICENSE.txt"), "."))
+KEY = ROOT / "gelscribe" / "app" / "resources" / "update-key.txt"   # without it, new versions are only announced
+if KEY.is_file():
+    datas.append((str(KEY), RES))
 
 hiddenimports = (collect_submodules("gelscribe", filter=lambda n: n != "gelscribe.bootstrap")
                  + collect_submodules("imagecodecs"))   # imagecodecs loads its codecs by name

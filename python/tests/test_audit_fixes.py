@@ -408,7 +408,7 @@ def test_the_tutorials_pieces_still_line_up(tmp_path, capsys):
                "--no-snap", "--ticks", "92,128,196,222,284")[0] == 0
     code, _, err = run(capsys, "edit", folder, "--add-gel", DOCS / "bottom-piece.png", "--gel", 2, "--rows", "35,337",
                        "--align", "auto")
-    assert code == 0 and "gel 2: shift -54.83 px, scale 1.025; the worst lane is 4.2 px off" in err   # as in the tutorial
+    assert code == 0 and "gel 2: shift -54.41 px, scale 1.0242; the worst lane is 4.1 px off" in err   # as the Mac's command line says
     p = project(folder)
     pkg = GelPackage.read(folder)
     gel = WorkingImage(SourceImage(pkg.strip_data(1)), p.strip_project(1))
@@ -446,7 +446,7 @@ def test_command_line_values_are_checked_and_a_mistake_changes_nothing(cut, caps
     for args, message in [(["--strict", "maybe"], "--strict wants on or off"),
                           (["--strict", "ON", "--rotate", "nan"], "--rotate wants degrees"),
                           (["--rotate", "inf", "--strict", "off"], "--rotate wants degrees"),
-                          (["--strict", "off", "--rotate", "400"], "--rotate wants degrees between -360 and 360"),
+                          (["--strict", "off", "--rotate", "400"], "--rotate wants degrees from -180 to 180"),
                           (["--gel", 2, "--scale", "0"], "--scale wants a number from 0.5 to 2"),
                           (["--gel", 2, "--scale", "-1"], "--scale wants a number from 0.5 to 2"),
                           (["--gel", 2, "--shift", "inf"], "--shift wants pixels"),
@@ -458,14 +458,14 @@ def test_command_line_values_are_checked_and_a_mistake_changes_nothing(cut, caps
                           (["--auto-lanes", "0"], "--auto-lanes wants 2 to"),
                           (["--auto-lanes", "two"], "--auto-lanes wants the number of lanes"),
                           (["--ticks", "10,nan"], "--ticks wants rows like 60,110,170"),
-                          (["--ticks", "9999"], "--ticks: 9999 is outside gel 1 (rows 0–160)"),
-                          (["--ticks", "-3"], "--ticks: -3 is outside gel 1"),
-                          (["--gel", 2, "--ticks", "300"], "--ticks: 300 is outside gel 2 (rows 0–220)"),
-                          (["--name", "X@900"], "--name: 900 is outside gel 1"),
-                          (["--dividers", "5,nan"], "--dividers wants X,X"),
-                          (["--dividers", "5,99999"], "--dividers wants positions inside the image (0–620)"),
+                          (["--ticks", "9999"], "--ticks wants rows inside the gel, from 0 to 160"),
+                          (["--ticks", "-3"], "--ticks wants rows inside the gel, from 0 to 160"),
+                          (["--gel", 2, "--ticks", "300"], "--ticks wants rows inside the gel, from 0 to 220"),
+                          (["--name", "X@900"], "--name wants rows inside the gel, from 0 to 160"),
+                          (["--dividers", "5,nan"], "--dividers wants x positions like 95,165,240"),
+                          (["--dividers", "5,99999"], "--dividers wants positions inside the gel, from 0 to 620"),
                           (["--crop", "1,2,3,nan"], "--crop wants X0,Y0,X1,Y1 or fit"),
-                          (["--crop", "700,10,800,20"], "--crop is outside the 620×160 image"),
+                          (["--crop", "700,10,800,20"], "That crop is outside the image, which is 620×160 px."),
                           (["--turn", "45"], "--turn wants 90, 180 or 270"),
                           (["--turn", "-90"], "--turn wants 90, 180 or 270"),
                           (["--fill", "300"], "--fill wants"),
@@ -582,7 +582,8 @@ def test_each_gel_continues_the_ladder_or_has_its_own():
     p.ladder.bands[2].size = 140
     assert p.ladder_warnings == ["140 sits below 80. Sizes should shrink down the lane.", "The same size is on more than one tick."]
     ops.set_own_ladder(p, 2, False)
-    assert not p.strips[1].own_ladder and [s for _, s in _sizes(p)] == [140, 80, 50, 40, 30, 20]
+    # it carries on after the 40 above it again; the other gels keep the sizes they had
+    assert not p.strips[1].own_ladder and [s for _, s in _sizes(p)] == [140, 80, 140, 40, 30, 20]
     # the gel with the lanes can have one too, wherever it sits; the top gel always starts the first group
     p.main_position = 1   # bottom.png, the lanes gel, third.png
     ops.set_own_ladder(p, None, True)
@@ -633,7 +634,7 @@ def test_the_command_line_sets_the_own_ladder_of_a_gel(cut, capsys):
     p = project(cut)
     assert p.strips[0].own_ladder and not p.own_ladder and [b.size for b in p.ladder.bands] == [140, 115, 140]
     assert json.loads((cut / "project.json").read_text())["strips"][0]["own_ladder"] is True
-    assert run(capsys, "edit", cut, "--gel", 2, "--ticks", 120, "--no-snap")[0] == 0   # the next tick restarts the count too
+    assert run(capsys, "edit", cut, "--gel", 2, "--ticks", "90,120", "--no-snap")[0] == 0   # the next tick restarts the count too
     assert [b.size for b in project(cut).ladder.bands] == [140, 115, 140, 115]
     assert run(capsys, "edit", cut, "--gel", 2, "--own-ladder", "off")[0] == 0
     assert [b.size for b in project(cut).ladder.bands] == [140, 115, 80, 70]

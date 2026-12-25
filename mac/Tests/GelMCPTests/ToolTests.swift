@@ -462,3 +462,16 @@ private func readProject(_ url: URL) throws -> GelProject { try GelPackage.read(
         _ = try GelProject.encoder().encode(p)   // and it can be saved
     }
 }
+
+@Suite struct LinkedOverlayTools {
+    @Test func aCropOfTheLanesGelGoesToTheScansLinkedWithIt() async throws {
+        let f = Folder(), c = Client()
+        let url = try makeProject(in: f, gels: 2) { pkg in _ = try? pkg.addOverlay(red: nil, green: 1) }
+        #expect(try readProject(url).strips[1].overlay?.linked == true)
+        let r = await c.tool("set_crop", ["project": .string(url.path), "x0": 10, "y0": 20, "x1": 500, "y1": 280])
+        #expect(!r.isError, "\(r.text)")
+        let p = try readProject(url)
+        #expect(p.crop == PixelRect(x0: 10, y0: 20, x1: 500, y1: 280))
+        for s in p.strips { #expect([s.left, s.top, s.right, s.bottom] == [10, 20, 500, 280]) }
+    }
+}

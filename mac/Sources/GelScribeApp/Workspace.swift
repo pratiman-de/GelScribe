@@ -5,7 +5,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 enum Tool: String, CaseIterable, Identifiable {
-    case select, lanes, ladder, names, crop, straighten, pan
+    case select, lanes, ladder, names, measure, crop, straighten, pan
     var id: String { rawValue }
 
     var title: String {
@@ -14,6 +14,7 @@ enum Tool: String, CaseIterable, Identifiable {
         case .lanes: "Lane Dividers"
         case .ladder: "Ladder Ticks"
         case .names: "Band Names"
+        case .measure: "Measure"
         case .crop: "Crop"
         case .straighten: "Straighten"
         case .pan: "Pan"
@@ -21,12 +22,23 @@ enum Tool: String, CaseIterable, Identifiable {
     }
     /// Crop and straighten work on the whole image; the other tools on the figure.
     var usesFullImage: Bool { self == .crop || self == .straighten }
+    /// Whether the canvas shows `s` as selected with this tool: what it doesn't show isn't left selected (Delete would take it).
+    func shows(_ s: Selection) -> Bool {
+        if usesFullImage { return false }
+        switch s {
+        case .box: return self == .measure
+        case .tick: return self == .ladder || self == .select
+        case .name: return self == .names || self == .select
+        case .divider, .text: return true
+        }
+    }
     var symbol: String {
         switch self {
         case .select: "cursorarrow"
         case .lanes: "rectangle.split.3x1"
         case .ladder: "ruler"
         case .names: "tag"
+        case .measure: "chart.bar.xaxis"
         case .crop: "crop"
         case .straighten: "angle"   // not "level": it looks like the ladder tool's ruler
         case .pan: "hand.raised"
@@ -38,6 +50,7 @@ enum Tool: String, CaseIterable, Identifiable {
         case .lanes: "l"
         case .ladder: "k"
         case .names: "n"
+        case .measure: "m"
         case .crop: "c"
         case .straighten: "r"
         case .pan: "h"
@@ -49,7 +62,8 @@ enum Tool: String, CaseIterable, Identifiable {
         case .lanes: "Click between lanes · drag an end to tilt · ⌥-click to delete"
         case .ladder: "Click a ladder band · snaps to its center (⌥ = free)"
         case .names: "Click a band to name it · snaps to its center (⌥ = free)"
-        case .crop: "Drag edges or corners · Return when done"
+        case .measure: "Click a band to box it · drag to draw a box · ⌥-click to delete"
+        case .crop: "Drag edges or corners · Return keeps it · Esc puts it back"
         case .straighten: "Drag along a band row or a lane edge · the image turns to level it"
         case .pan: "Drag to move · pinch or ⌘-scroll to zoom"
         }
@@ -57,14 +71,15 @@ enum Tool: String, CaseIterable, Identifiable {
 }
 
 enum InspectorTab: String, CaseIterable, Identifiable {
-    case labels, ladder, names, figure, export
+    case labels, ladder, names, measure, figure, export
     var id: String { rawValue }
-    var title: String { rawValue.capitalized }
+    var title: String { self == .labels ? "Lanes and labels" : rawValue.capitalized }
     var symbol: String {
         switch self {
-        case .labels: "textformat"
+        case .labels: Tool.lanes.symbol   // the Lane tool's own icon: the tool opens this tab, so they look alike
         case .ladder: "ruler"
         case .names: "tag"
+        case .measure: "chart.bar.xaxis"
         case .figure: "slider.horizontal.3"
         case .export: "square.and.arrow.up"
         }
@@ -75,14 +90,47 @@ enum Selection: Equatable {
     case divider(UUID)
     case tick(UUID)
     case name(UUID)
+    /// A band box (the Measure tool).
+    case box(UUID)
     /// A label in the figure, selected to change its size.
     case text(FigureRole)
+}
+
+/// What tells one gel's image from every other: its file name, the fingerprint taken when it was added, its size and its first
+/// bytes. All of them together: the two channels of a scan have the same size and the same first bytes.
+nonisolated struct ImageIdentity: Hashable {
+    let file: String, sha256: String?, bytes: Int, head: Data
+    init(file: String, sha256: String?, data: Data) {
+        self.file = file
+        self.sha256 = sha256
+        bytes = data.count
+        head = Data(data.prefix(64))
+    }
+}
+
+/// Watches an undo manager for one workspace; the watching ends with it.
+private final class UndoWatch {
+    nonisolated(unsafe) private var tokens: [NSObjectProtocol] = []
+    init(_ um: UndoManager, about: [(Notification.Name, @MainActor () -> Void)]) {
+        tokens = about.map { name, act in
+            NotificationCenter.default.addObserver(forName: name, object: um, queue: nil) { _ in
+                if Thread.isMainThread { MainActor.assumeIsolated { act() } }
+            }
+        }
+    }
+    deinit { tokens.forEach(NotificationCenter.default.removeObserver) }
+}
+
+extension LadderPreset {
+    /// Whether `sizes` is this ladder's list, in any of its gel systems.
+    func has(sizes list: [Double]) -> Bool { list == sizes || systems.contains { $0.sizes == list } }
 }
 
 @Observable
 final class Workspace {
     let document: GelDocument
-    var undoManager: UndoManager?
+    var undoManager: UndoManager? { didSet { if undoManager !== oldValue { watchUndo() } } }
+    @ObservationIgnored private var undoWatch: UndoWatch?
     let id = UUID()
     let openedAt = Date()
     var fileURL: URL?
@@ -104,13 +152,17 @@ final class Workspace {
                 sayAboutTool(lanesToolNote)
                 return
             }
+            if tool != oldValue { leaveCanvas?() }   // with the crop below still as it was when the Crop tool was chosen
             if tool == .crop { rememberCrop() } else if oldValue == .crop { cropBackup = nil }
+            if let s = selection, !tool.shows(s) { selection = nil }
+            pendingReveal = nil
             switch tool {
             case .lanes: inspectorTab = .labels
             case .ladder: inspectorTab = .ladder
             case .names: inspectorTab = .names
-            case .crop: inspectorTab = .figure   // the crop section lives there
-            case .straighten: inspectorTab = .figure; inspectorVisible = true   // Strict and the angle live there
+            case .measure: inspectorTab = .measure; inspectorVisible = true   // the numbers are in the inspector
+            case .crop: inspectorTab = .figure; pendingReveal = .crop   // the crop section lives there: shown, not the tab's top
+            case .straighten: inspectorTab = .figure; inspectorVisible = true; pendingReveal = .rotate   // the angle lives there
             case .select, .pan: break
             }
         }
@@ -118,12 +170,58 @@ final class Workspace {
 
     /// Why a tool can't be used right now, shown in the status pill for a few seconds.
     var toolNote: String?
-    private func sayAboutTool(_ note: String) {
+    private func sayAboutTool(_ note: String, seconds: Double = 4) {
         toolNote = note
         Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(4))
+            try? await Task.sleep(for: .seconds(seconds))
             if self?.toolNote == note { self?.toolNote = nil }
         }
+    }
+
+    /// Says, in the status pill, what came of a command: long enough to read a sentence or two. Nil says nothing.
+    func say(_ note: String?) {
+        if let note { sayAboutTool(note, seconds: 12) }
+    }
+
+    /// What a command just did ("Copied figure"), and the files it made, which the pill offers to show in Finder.
+    struct DoneNote: Equatable {
+        var text: String
+        var files: [URL] = []
+        /// How long it stays: longer with a button to click.
+        var seconds: Double { files.isEmpty ? 4 : 8 }
+    }
+    private(set) var doneNote: DoneNote?
+    @ObservationIgnored private var doneTimer: Task<Void, Never>?
+    /// How the pill shows a file it says was saved.
+    @ObservationIgnored var showInFinder: ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) }
+
+    /// Confirms, in the status pill, a command whose result can't be seen in the window. Any other note there is shown instead of it.
+    func say(done text: String, files: [URL] = []) {
+        let note = DoneNote(text: text, files: files)
+        doneNote = note
+        doneTimer?.cancel()
+        doneTimer = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(note.seconds))
+            if !Task.isCancelled { self?.doneNote = nil }
+        }
+    }
+
+    /// What there is to know about image files just opened or added (the orientation tag was followed, only the first page was read),
+    /// with the file's name when there are several; nil when nothing.
+    nonisolated static func openingNote(_ files: [(name: String, data: Data)]) -> String? {
+        let lines = files.compactMap { f -> String? in
+            let notes = GelPackage.openingNotes(for: f.data)
+            return notes.isEmpty ? nil : (files.count > 1 ? f.name + ": " : "") + notes.joined(separator: " ")
+        }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+
+    /// A new project's window has opened: what there is to know about its image, and the band names that came from another gel (New Gel
+    /// with These Labels; a project just made from an image has no others).
+    func sayWhatOpened() {
+        let image = document.imageData.flatMap { Self.openingNote([(project.image, $0)]) }
+        let lines = [image, LabelScheme.carriedNote(project.annotations.count)].compactMap { $0 }
+        say(lines.isEmpty ? nil : lines.joined(separator: "\n"))
     }
 
     /// A click on an inspector tab: the tool follows, as the tab follows the tool. Figure and Export have no tool of
@@ -134,6 +232,7 @@ final class Workspace {
         case .labels: tool = .lanes
         case .ladder: tool = .ladder
         case .names: tool = .names
+        case .measure: tool = .measure
         case .figure: if ![.crop, .straighten, .pan].contains(tool) { tool = .select }
         case .export: if tool != .pan { tool = .select }
         }
@@ -142,19 +241,49 @@ final class Workspace {
     var selection: Selection?
     var snapping = true
     /// The gel the Figure tab, crop and straighten work on: nil = the one with the lanes, else its number in
-    /// `project.strips` (the names people see count from the top: `gelName`). Remembered by the gel's image file name, so
-    /// it stays the same gel when gels change places (undo and redo too). Choosing a gel clears the alignment note.
+    /// `project.strips` (the names people see count from the top: `gelName`). Remembered by the gel's own id, so it stays the same
+    /// gel when gels change places (undo and redo too), and when two gels use one file. Choosing a gel clears the notes.
     var activeStrip: Int? {
-        get { chosenImage.flatMap { name in project.strips.firstIndex { $0.image == name }.map { $0 + 1 } } }
+        get { chosenGel.flatMap { id in project.strips.firstIndex { $0.id == id }.map { $0 + 1 } } }
         set {
             let before = activeStrip
-            chosenImage = newValue.flatMap { $0 >= 1 && $0 <= project.strips.count ? project.strips[$0 - 1].image : nil }
+            chosenGel = newValue.flatMap { $0 >= 1 && $0 <= project.strips.count ? project.strips[$0 - 1].id : nil }
             alignNote = nil
+            linkNote = nil
+            if activeStrip != before {
+                channelChoice = nil   // another gel: its picker starts on its own first channel range
+                clearNotes()
+            }
             if activeStrip != before, showsGel { gelShownChanged() }   // a gel view shows the chosen gel: it follows
             if tool == .crop { rememberCrop() }
         }
     }
-    private var chosenImage: String?
+    private var chosenGel: UUID?
+    /// The channel Brightness & Contrast works on, for the colour gel it was chosen on (see `contrastChannel`). View state, never saved.
+    var channelChoice: (gel: String, channel: ContrastChannel)?
+    /// The overlay being chosen in the Add Overlay sheet (nil: the sheet is closed).
+    var overlayChoice: OverlayChoice?
+    /// A LI-COR scan's other channel, found next to the file a new project was made from, waiting for Add Both or Not Now.
+    var secondChannelOffer: SecondChannelOffer?
+    /// Where the new-scan settings (`NewScanSettings`) are read: the user's defaults, a suite of their own in tests.
+    @ObservationIgnored var defaults: UserDefaults = .standard {
+        didSet {
+            document.settings = defaults
+            openCards = FigureCard.saved(in: defaults)
+        }
+    }
+    /// The cards of the Figure tab that are open. What the user opens or closes is remembered in the settings; a card a tool or a
+    /// command opened is open in this window only.
+    private(set) var openCards = FigureCard.saved(in: .standard)
+    /// A click on a card's header.
+    func toggleCard(_ card: FigureCard) {
+        let open = !openCards.contains(card)
+        if open { openCards.insert(card) } else {
+            endEditing?()   // a number typed in the card is kept, as when another gel is chosen
+            openCards.remove(card)
+        }
+        FigureCard.save(card, open: open, in: defaults)
+    }
 
     // MARK: the figure and one gel on its own (view state, never saved)
 
@@ -164,14 +293,12 @@ final class Workspace {
     /// The gel on view is one of the stacked ones (the gel with the lanes shows as a figure of its own, like a single gel).
     var viewsOtherGel: Bool { showsGel && activeStrip != nil }
     /// The lane dividers belong to the gel with the lanes, so they can't be set while another gel is on view.
-    /// Side by side every gel has its own lanes, set in that gel's own view; the figure itself has no dividers to set.
-    var lanesToolOff: Bool { project.isSideBySide ? !showsGel : viewsOtherGel }
-    var lanesToolNote: String {
-        project.isSideBySide ? "Lane dividers are set in each gel's own view: choose a gel in the switcher above the figure."
-            : "Lane dividers are set on \(gelName(nil)), the gel with the lanes."
-    }
-    /// The gel whose lane dividers the Lane tool edits: the gel on view when the gels sit side by side, else the gel with the lanes (nil).
-    var laneGel: Int? { project.isSideBySide && showsGel ? activeStrip : nil }
+    /// Side by side every gel has its own lanes, set right in the figure (a click on a gel chooses it) or in its own view.
+    var lanesToolOff: Bool { !project.isSideBySide && viewsOtherGel }
+    var lanesToolNote: String { "Lane dividers are set on \(gelName(nil)), the gel with the lanes." }
+    /// The gel whose lane dividers the Lane tool edits: side by side, the chosen gel (the one on view, or the one last clicked in the
+    /// figure); else the gel with the lanes (nil).
+    var laneGel: Int? { project.isSideBySide ? activeStrip : nil }
     /// Its dividers and lanes, its working size, and the rows of it the figure keeps (where the divider ends are).
     var laneSet: Lanes { project.lanes(ofGel: laneGel) }
     var laneGelSize: (width: Int, height: Int) { gelSize(laneGel) ?? (imageWidth, imageHeight) }
@@ -198,6 +325,7 @@ final class Workspace {
     /// The switcher's "Gel N", or a double-click on a gel: chooses it and shows it on its own (nil = the gel with the lanes).
     func showGel(_ k: Int?) {
         guard project.strips.isEmpty == false, k == nil || (k! >= 1 && k! <= project.strips.count) else { return }
+        if k != activeStrip { endEditing?() }   // a number typed for the last gel stays with it
         let wasShowing = showsGel
         activeStrip = k   // a gel view that was showing follows by itself
         gelViewOn = true
@@ -207,6 +335,7 @@ final class Workspace {
     /// A click on a gel in the Gels list: it becomes the chosen gel, and a gel view moves to it (the figure stays the figure).
     func chooseGel(_ k: Int?) {
         guard k == nil || (k! >= 1 && k! <= project.strips.count) else { return }
+        if k != activeStrip { endEditing?() }
         activeStrip = k
     }
 
@@ -225,22 +354,43 @@ final class Workspace {
     }
     /// Waiting for the user to agree to turning Strict off so brightness & contrast go into exports.
     var pendingContrastExport = false
-    /// Bumped to scroll the inspector to Brightness & Contrast.
-    var revealContrast = 0
-    /// Bumped to scroll the Figure tab to its top, where the Original image switch is.
-    var revealStrict = 0
+    /// A section of the Figure tab to scroll to.
+    enum Reveal: Equatable { case originalPixels, contrast, rotate, crop }
+    /// The section the inspector still has to scroll to. It takes it (`takeReveal`) when it is showing, or as soon as it appears, so
+    /// a hidden inspector opens at the right place too.
+    private(set) var pendingReveal: Reveal? {
+        didSet {
+            if pendingReveal == .rotate { revealRotate += 1 }
+            if pendingReveal == .crop { revealCrop += 1 }
+        }
+    }
+    /// How many times the Rotate and the Crop section were asked for.
+    @ObservationIgnored private(set) var revealRotate = 0
+    @ObservationIgnored private(set) var revealCrop = 0
+    /// The inspector is showing: what to scroll to, once, its card opened. Nil when there is nothing, or another tab is showing.
+    func takeReveal() -> Reveal? {
+        guard let r = pendingReveal else { return nil }
+        pendingReveal = nil
+        guard inspectorTab == .figure else { return nil }
+        openCards.insert(r.card)
+        return r
+    }
+    /// The Figure tab at the Keep original pixels switch (the toolbar's badge).
+    func showOriginalPixels() {
+        inspectorTab = .figure
+        inspectorVisible = true
+        pendingReveal = .originalPixels
+    }
     var showGuides = true
     var inspectorVisible = true
     var inspectorTab: InspectorTab = .labels
-    /// The ladder in use; new projects start with the last one chosen.
-    var presetID: String = UserDefaults.standard.string(forKey: "lastLadderPreset") ?? "thermo-pageruler-prestained"
     var quickLabels = ""
     /// Waiting for a click that puts the ladder's unit label ("kDa") at that height.
     var placingUnit = false
     var zoomRequest: ZoomRequest?
     var recentNames: [String] = UserDefaults.standard.stringArray(forKey: "recentNames") ?? []
     /// What Quick labels has to say about the text typed (a warning, or why it was refused), shown under the field.
-    var lastError: String?
+    var lastError: String? { didSet { if lastError != nil { labelNoteState = labelState } } }
 
     /// Something the user needs to be told wherever they are (an export that failed, a gel that couldn't be added): shown
     /// as an alert on the window.
@@ -250,13 +400,20 @@ final class Workspace {
     }
     var problem: Problem?
 
+    /// Where ⌘C and ⌘V on the canvas or the figures column copy a figure to and paste one from: the clipboard. Tests give it a
+    /// pasteboard of their own, so the user's clipboard is never touched.
+    @ObservationIgnored var clipboard: NSPasteboard = .general
+    /// Whether `clipboard` held a GelScribe figure when last looked (`refreshClipboard`). The column's Paste Figure needs a value
+    /// that is watched: its menu is made with the view, not when it opens.
+    var clipboardHasFigure = false
+
     enum ZoomRequest: Equatable { case fit, actual, zoomIn, zoomOut }
 
     init(document: GelDocument) {
         self.document = document
+        shownFigure = document.currentFigureID
+        showsFigureBrowser = document.figureCount > 1   // a project with one figure starts without the column
         defer { refreshCaches() }
-        if let name = document.project.ladder?.name,
-           let p = LadderLibrary.all().first(where: { $0.displayName == name }) { presetID = p.id }
         quickLabels = QuickLabels.shorthand(document.project)
     }
 
@@ -272,6 +429,8 @@ final class Workspace {
     private(set) var mainProblem: String?
 
     @ObservationIgnored private var imageKey: Int?
+    /// The image `source` was decoded from.
+    @ObservationIgnored private var sourceIdentity: ImageIdentity?
     @ObservationIgnored private var viewKey: String?
     @ObservationIgnored private(set) var source: SourceImage?
     @ObservationIgnored private(set) var working: WorkingImage? {
@@ -279,14 +438,13 @@ final class Workspace {
     }
     /// Whether the gel's image is decoded: what menu commands check, since `working` itself isn't observed.
     private(set) var imageReady = false
-    @ObservationIgnored private(set) var dark: GrayImage?
-    /// The gel with the lanes' full-frame screen image as built, at `builtRotation`; `displayFull` is what is shown: while a new angle's
+    /// The band map of the gel with the lanes, for snapping and finding bands (made while it is used), and which way its bands go.
+    var dark: GrayImage? { working?.bandMap(bandsDark: mappedDark) }
+    @ObservationIgnored private var mappedDark = true
+    /// The gel with the lanes' full-frame screen images as built, at `builtRotation`; `displayFull` is what is shown: while a new angle's
     /// pixels are being made in the background it is this one turned by the difference on a small copy, so changing the angle is
     /// instant (see `RotationPreview`).
-    @ObservationIgnored private var displayBuilt: CGImage?
-    /// The same at about half the size, for drawing while the image is shown much smaller than its pixels (see `viewReduced`): a
-    /// brightness change makes it from the 16-bit pixels in a few milliseconds, where the full image takes the screen far longer to draw.
-    @ObservationIgnored private var displayProxy: CGImage?
+    @ObservationIgnored private var mainViews: GelViews?
     /// Set by the canvas when it draws: the gel is on screen at under half a screen pixel per image pixel, so the reduced pictures are
     /// as sharp as can be seen, and far quicker to draw. Pictures are always what image pixels `imageWidth` × `imageHeight` describe,
     /// at some size; `cropped` and the stacking scale by `image.width / imageWidth`.
@@ -300,11 +458,10 @@ final class Workspace {
     /// Set by the canvas: draw again (a background build finished).
     @ObservationIgnored var redraw: (() -> Void)?
 
-    /// What the canvas draws for the gel with the lanes: `displayBuilt`, turned to the angle now asked for until its pixels are ready.
+    /// What the canvas draws for the gel with the lanes: `mainViews`, turned to the angle now asked for until its pixels are ready.
     /// At most the preview's own size when turned; consumers scale by `image.width / imageWidth`.
     var displayFull: CGImage? {
-        guard let built = displayBuilt else { return nil }
-        let base = viewReduced ? displayProxy ?? built : built
+        guard let base = mainViews?.view(reduced: viewReduced) else { return nil }
         let d = project.effectiveRotation - builtRotation
         guard abs(d) > 1e-9 else { return base }
         return mainPreview.image(of: base, key: "\(viewKey ?? "")|\(viewReduced)", degrees: d, fill: Double(working?.figureFill ?? 1)) ?? base
@@ -313,14 +470,164 @@ final class Workspace {
     /// The angle difference being previewed (0 when the pixels are current), for cache keys.
     private var mainPending: Double { project.effectiveRotation - builtRotation }
 
+    // MARK: figures (the rest is in FigureBrowser.swift)
+
+    /// The figure the caches and the view state below were made for.
+    @ObservationIgnored private var shownFigure: UUID?
+    /// The column of figures on the left is showing. View state for this window, never saved.
+    var showsFigureBrowser: Bool {
+        didSet { if showsFigureBrowser { refreshThumbnails() } }
+    }
+
+    /// Each figure's small picture by its id (`GelDocument.figureIDs`), once made; what each was made from; the ones being made;
+    /// and how many have been made (for the tests). See `refreshThumbnails`.
+    var thumbnails: [UUID: CGImage] = [:]
+    @ObservationIgnored var thumbnailMadeFrom: [UUID: GelProject] = [:]
+    @ObservationIgnored var thumbnailsRunning: Set<UUID> = []
+    @ObservationIgnored var thumbnailWait: Task<Void, Never>?
+    @ObservationIgnored var thumbnailRenders = 0
+
+    /// Set by the canvas: ends the editing of a text field of the window, so what was typed is taken now.
+    @ObservationIgnored var endEditing: (() -> Void)?
+    /// Set by the canvas: another tool was chosen, so an editor open over it is closed (what was typed is kept) and a drag still held is
+    /// given up.
+    @ObservationIgnored var leaveCanvas: (() -> Void)?
+
+    /// What every command on figures does first: a field being typed in is finished, and a typing run or a drag that is still going is
+    /// closed as a step of its own, all on the figure they belong to. `beforeAnotherStep`: the command makes an undo step.
+    /// `leavingField` false: the user stays in the field (an LLM's edit of another figure comes while they type).
+    func finishOpenEdits(beforeAnotherStep: Bool, leavingField: Bool = true) {
+        if leavingField { endEditing?() }
+        if typingQuickLabels { finishQuickLabels(normalize: false, beforeAnotherStep: beforeAnotherStep) }
+        finishTyping()
+        document.closeGesture(undoManager: undoManager, beforeAnotherStep: beforeAnotherStep)
+    }
+
+    /// Undo and redo: what is being typed in Quick labels is closed first (so Undo takes back that, not the step before it too), and
+    /// the notes about what the last command did go.
+    private func watchUndo() {
+        guard let um = undoManager else { undoWatch = nil; return }
+        undoWatch = UndoWatch(um, about: [
+            // posted by `undo()` and `redo()` before they take a step (and by `canRedo`), outside any group
+            (.NSUndoManagerCheckpoint, { [weak self, weak um] in
+                guard let self, let um, self.typingQuickLabels, !um.isUndoing, !um.isRedoing, um.groupingLevel == 0 else { return }
+                self.finishQuickLabels(normalize: false)
+            }),
+            (.NSUndoManagerDidUndoChange, { [weak self] in self?.clearNotes(); self?.finishTyping() }),
+            (.NSUndoManagerDidRedoChange, { [weak self] in self?.clearNotes(); self?.finishTyping() }),
+        ])
+    }
+
+    /// Works on figure `n` (1-based) from now on: the canvas, the tools, the inspector and exports. Not an undo step.
+    func selectFigure(_ n: Int) {
+        guard n >= 1, n <= document.figureCount, n != document.currentFigure else { return }
+        finishOpenEdits(beforeAnotherStep: false)   // what was typed goes to the figure it was typed in
+        document.selectFigure(n, undoManager: undoManager)
+        refreshCaches()
+    }
+
+    /// Another figure is on view (chosen, or an undo went to it): everything made from the last one goes, and the view starts
+    /// over on the new one, fitted.
+    private func figureChanged() {
+        shownFigure = document.currentFigureID
+        source = nil; sourceIdentity = nil; working = nil; mainViews = nil
+        imageKey = nil; viewKey = nil; baseKey = nil; builtRotation = 0
+        mainBuild.serial += 1
+        mainPreview = RotationPreview.Cache()
+        stripCache = [:]; stripFailures = [:]
+        composedKey = nil; composed = nil; croppedCache = nil; measureCache = nil; aloneKey = nil; aloneImage = nil
+        statsKey = nil; statsCache = nil; channelStatsKey = nil; channelStatsCache = nil
+        if typingQuickLabels { typingQuickLabels = false; quickPause?.cancel() }
+        finishTyping()
+        chosenGel = nil; gelViewOn = false; lastViewed = nil
+        selection = nil
+        clearNotes()
+        channelChoice = nil; overlayChoice = nil; cropBackup = nil; placingUnit = false; pendingStraighten = nil
+        if tool == .crop { tool = .select }
+        quickLabels = QuickLabels.shorthand(project)
+        zoomRequest = .fit
+        cacheRevision += 1
+    }
+
+    // MARK: notes about what a command did
+
+    /// Every note goes: another figure or gel is chosen, or a step was undone or redone.
+    func clearNotes() {
+        alignNote = nil; linkNote = nil; measureNote = nil
+        laneFindNote = nil; ladderFindNote = nil; lastError = nil
+        figureWidthAsked = nil
+        if doneNote?.files.isEmpty == true { doneNote = nil }   // (a file that was saved is still there)
+    }
+
+    private struct LaneState: Equatable { var lanes: Int, bandsDark: Bool }
+    private struct LadderState: Equatable { var ticks: [UUID], lanes: Int }
+    private struct LabelState: Equatable { var rows: [LabelRow], lanes: Int }
+    private var laneState: LaneState {
+        LaneState(lanes: laneSet.centers.count, bandsDark: laneGel.map { project.strips[$0 - 1].display.bandsDark } ?? project.display.bandsDark)
+    }
+    private var ladderState: LadderState { LadderState(ticks: project.ladder?.bands.map(\.id) ?? [], lanes: project.laneCount) }
+    private var labelState: LabelState { LabelState(rows: project.rows, lanes: project.laneCount) }
+    private struct LinkState: Equatable { var keeps: [Bool], angles: [Double] }
+    private static func linkState(_ p: GelProject) -> LinkState {
+        LinkState(keeps: [p.isStrict(gel: nil)] + p.strips.indices.map { p.isStrict(gel: $0 + 1) }, angles: [p.rotateDeg] + p.strips.map(\.rotateDeg))
+    }
+    /// What each note was said of, so it goes when that changes (see `dropOldNotes`).
+    @ObservationIgnored private var laneNoteState: LaneState?
+    @ObservationIgnored private var ladderNoteState: LadderState?
+    @ObservationIgnored private var labelNoteState: LabelState?
+    @ObservationIgnored private var linkNoteState: LinkState?
+
+    /// Drops the notes that no longer describe the figure: other lanes than Find Lanes counted, other ticks than Find Bands left, other
+    /// labels than the warning is about, or a Keep original pixels switch or an angle changed since linked gels couldn't follow.
+    private func dropOldNotes() {
+        if laneFindNote != nil, laneNoteState != laneState { laneFindNote = nil }
+        if ladderFindNote != nil, ladderNoteState != ladderState { ladderFindNote = nil }
+        if lastError != nil, labelNoteState != labelState { lastError = nil }
+        if linkNote != nil, linkNoteState != Self.linkState(project) { linkNote = nil }
+    }
+
+    // MARK: what the menus show
+
+    /// What the menu bar shows of the project. The document isn't watched there, so this changes only when one of these does, and the
+    /// menus follow without being made again on every step of a drag.
+    struct MenuFacts: Equatable {
+        var hasImage = false
+        var flips: [GelFlip] = []
+        var figures = 1
+        var exportDPI: Double?
+        var gelWidth = 0.0, figureWidth = 0.0
+        var arrangement = Arrangement.topToBottom
+    }
+    private(set) var menuFacts = MenuFacts()
+    private func refreshMenuFacts() {
+        let p = project
+        let now = MenuFacts(hasImage: document.hasImage, flips: [p.flip] + p.strips.map(\.flip), figures: document.figureCount,
+                            exportDPI: p.style.exportDPI, gelWidth: p.style.gelWidthIn, figureWidth: working == nil ? 0 : stack.crop.width,
+                            arrangement: p.arrangement)
+        if now != menuFacts { menuFacts = now }
+    }
+
+    /// The decoded images of the figure on view, as far as they are decoded: the gel with the lanes, and each strip by its number.
+    var decodedSources: (main: SourceImage?, strips: [SourceImage?]) {
+        (source, project.strips.map { stripCache[Self.cacheKey($0)]?.source })
+    }
+
     /// Rebuilds decode/analysis caches only when the image or a pixel-affecting setting changed.
     func refreshCaches(settle: Bool = false) {
+        if shownFigure != document.currentFigureID { figureChanged() }
+        var pixelsChanged = false   // the panels show what is worked out from the pixels: they look again
+        defer {
+            if pixelsChanged { cacheRevision += 1 }
+            dropOldNotes()
+            refreshMenuFacts()
+            if showsFigureBrowser { refreshThumbnails() }
+        }
         if lanesToolOff, tool == .lanes { tool = .select }   // side by side, the figure has no dividers to set (each gel's own view has)
         if gelViewOn, project.strips.isEmpty { gelViewOn = false }   // the gels are gone (removed, or an undo): the figure is all there is
         // the gel on view changed without being asked (an undo took the gel away): the new one is shown to fit
         if viewedKey != lastViewed, viewedKey != nil { gelShownChanged() } else { lastViewed = viewedKey }
         guard let data = document.imageData else {
-            source = nil; working = nil; dark = nil; displayBuilt = nil; imageKey = nil; viewKey = nil; baseKey = nil
+            source = nil; sourceIdentity = nil; working = nil; mainViews = nil; imageKey = nil; viewKey = nil; baseKey = nil
             if imageWidth != 0 { imageWidth = 0; imageHeight = 0; measuredBackground = nil }
             if mainProblem != nil { mainProblem = nil }
             stripCache = [:]; stripFailures = [:]
@@ -330,22 +637,26 @@ final class Workspace {
         }
         let p = project
         var h = Hasher()
-        h.combine(data.count); h.combine(data.prefix(64)); h.combine(p.strict); h.combine(p.fillPadding)
+        let picture = ImageIdentity(file: p.image, sha256: p.imageSHA256, data: data)
+        h.combine(picture); h.combine(p.strict); h.combine(p.fillPadding)
         h.combine(p.fillMode); h.combine(p.fillValue); h.combine(p.turn); h.combine(p.flip); h.combine(p.display.bandsDark)   // the snapping map follows it
         let base = h.finalize()
         let rot = p.effectiveRotation
         if base != baseKey || working == nil {   // another image, or a setting that changes every pixel: now
             do {
-                if source == nil || source!.data.count != data.count || imageKey == nil {
+                if source == nil || sourceIdentity != picture {
+                    source = nil; working = nil; mainViews = nil   // never another image's picture
                     source = try GelPackage(project: p, imageData: data).decodeMain()
+                    sourceIdentity = picture
                 }
                 let w = WorkingImage(source: source!, project: p)
-                installMain(w, dark: w.darkness(bandsDark: p.display.bandsDark), rotation: rot, base: base)
+                installMain(w, bandsDark: p.display.bandsDark, rotation: rot, base: base)
                 mainBuild.serial += 1
                 viewKey = nil
+                pixelsChanged = true
             } catch {
                 if mainProblem != error.localizedDescription { mainProblem = error.localizedDescription }
-                refreshStripCaches(p, settle: settle)   // the other gels are there all the same
+                if refreshStripCaches(p, settle: settle) { pixelsChanged = true }   // the other gels are there all the same
                 return
             }
         } else if rot != builtRotation {
@@ -354,33 +665,34 @@ final class Workspace {
             if settle {
                 mainBuild.serial += 1
                 let w = WorkingImage(source: source!, project: p)
-                installMain(w, dark: w.darkness(bandsDark: p.display.bandsDark), rotation: rot, base: base)
+                installMain(w, bandsDark: p.display.bandsDark, rotation: rot, base: base)
                 viewKey = nil
+                pixelsChanged = true
             } else {
                 startMainBuild(p, rotation: rot, base: base)
             }
         }
         let d = p.display
-        let vk = "\(imageKey ?? 0)|\(enhanceView)|\(d.black)|\(d.white)|\(d.gamma)|\(d.invert)"
+        let vk = "\(imageKey ?? 0)|\(enhanceView)|\(Self.displayKey(d))"
         if vk != viewKey, let working {
-            (displayBuilt, displayProxy) = Self.views(of: working, project: p, enhance: enhanceView)
+            mainViews = GelViews(working, project: p, enhance: enhanceView)
             viewKey = vk
         }
-        refreshStripCaches(p, settle: settle)
+        if refreshStripCaches(p, settle: settle) { pixelsChanged = true }
     }
 
-    /// A gel's screen image and, for a big one, its reduced copy (see `displayProxy`).
-    nonisolated static func views(of w: WorkingImage, project p: GelProject, enhance: Bool) -> (CGImage?, CGImage?) {
-        let full = w.viewImage(project: p, enhance: enhance)
-        guard max(w.width, w.height) > RotationPreview.maxSide, let full else { return (full, nil) }
-        let proxy = w.viewImage(project: p, enhance: enhance, maxSide: RotationPreview.maxSide)
-        return (full, proxy === full ? nil : proxy)
+    /// What of a gel's display settings its screen image depends on, for the view cache keys: a colour gel's own channel ranges
+    /// too, or a change to one of them would not redraw.
+    nonisolated static func displayKey(_ d: DisplaySettings) -> String {
+        func one(_ l: ChannelLevels?) -> String { l.map { "\($0.black),\($0.white),\($0.invert)" } ?? "-" }
+        let c = d.channels
+        return "\(d.black)|\(d.white)|\(d.gamma)|\(d.invert)|\(one(c.red))|\(one(c.green))|\(one(c.blue))"
     }
 
     /// Takes `w` (the gel with the lanes at `rotation`) and its darkness map as the current caches.
-    private func installMain(_ w: WorkingImage, dark map: GrayImage, rotation: Double, base: Int) {
+    private func installMain(_ w: WorkingImage, bandsDark: Bool, rotation: Double, base: Int) {
         working = w
-        dark = map
+        mappedDark = bandsDark
         baseKey = base
         builtRotation = rotation
         var h = Hasher(); h.combine(base); h.combine(rotation)
@@ -398,21 +710,21 @@ final class Workspace {
     private func startMainBuild(_ p: GelProject, rotation: Double, base: Int) {
         guard let source, mainBuild.shouldStart(for: rotation, redraw: { [weak self] in self?.redraw?() }) else { return }
         mainBuild.running = true
-        let serial = mainBuild.serial, enhance = enhanceView, started = base
+        let serial = mainBuild.serial, enhance = enhanceView, started = base, reduced = viewReduced
         Task.detached(priority: .userInitiated) {
             let w = WorkingImage(source: source, project: p)
-            let dk = w.darkness(bandsDark: p.display.bandsDark)
-            let (view, proxy) = Workspace.views(of: w, project: p, enhance: enhance)
-            let result = RotationBuild.Result(working: w, dark: dk, view: view, proxy: proxy)
+            _ = w.bandMap(bandsDark: p.display.bandsDark)   // (so that the first snap has it)
+            let views = GelViews(w, project: p, enhance: enhance)
+            _ = views.view(reduced: reduced)   // the one on show; the other when it is wanted
+            let result = RotationBuild.Result(working: w, views: views)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.mainBuild.running = false
                 if self.mainBuild.serial == serial, self.baseKey == started {   // nothing replaced these pixels meanwhile
-                    self.installMain(result.working, dark: result.dark, rotation: rotation, base: started)
+                    self.installMain(result.working, bandsDark: p.display.bandsDark, rotation: rotation, base: started)
                     let d = p.display
-                    self.viewKey = "\(self.imageKey ?? 0)|\(enhance)|\(d.black)|\(d.white)|\(d.gamma)|\(d.invert)"
-                    self.displayBuilt = result.view
-                    self.displayProxy = result.proxy
+                    self.viewKey = "\(self.imageKey ?? 0)|\(enhance)|\(Workspace.displayKey(d))"
+                    self.mainViews = result.views
                     self.cacheRevision += 1
                 }
                 self.redraw?()
@@ -431,12 +743,14 @@ final class Workspace {
         var preview = RotationPreview.Cache()
         var source: SourceImage
         var working: WorkingImage
-        var dark: GrayImage
+        var bandsDark: Bool
+        var dark: GrayImage { working.bandMap(bandsDark: bandsDark) }
         var viewKey = ""
-        var view: CGImage?
-        var proxy: CGImage?
+        var views: GelViews?
     }
-    /// By image file name, so removing a strip doesn't muddle the others.
+    /// What a strip's cached pictures are kept under: the gel itself and its file. Removing a strip doesn't muddle the others, and two
+    /// gels made from one file each keep their own turn, flip and brightness.
+    private static func cacheKey(_ s: GelStrip) -> String { s.id.uuidString + "|" + s.image }
     @ObservationIgnored private var stripCache: [String: PieceCache] = [:]
     /// The settings a strip's image failed to decode with, and why, so it isn't tried again on every redraw.
     @ObservationIgnored private var stripFailures: [String: (key: Int, message: String)] = [:]
@@ -446,37 +760,41 @@ final class Workspace {
     /// Why a gel's image can't be used, by its file name (observed, so the panels and the status pill follow).
     private(set) var stripProblems: [String: String] = [:]
 
-    private func refreshStripCaches(_ p: GelProject, settle: Bool = false) {
+    /// True when a gel's pixels were made, or a gel came or went.
+    private func refreshStripCaches(_ p: GelProject, settle: Bool = false) -> Bool {
+        var changed = false
         var sizes: [CGSize?] = []
         var problems: [String: String] = [:]
         var package: GelPackage?   // made only when a gel has to be decoded
         for (i, s) in p.strips.enumerated() {
+            let gel = Self.cacheKey(s)
             guard let data = document.stripData(i + 1) else {   // no picture stored for this gel
                 problems[s.image] = p.unreadableMessage(strip: i + 1)
                 sizes.append(nil)
                 continue
             }
             var h = Hasher()
-            h.combine(data.count); h.combine(data.prefix(64)); h.combine(p.isStrict(gel: i + 1)); h.combine(s.turn); h.combine(s.flip)
+            h.combine(ImageIdentity(file: s.image, sha256: s.imageSHA256, data: data)); h.combine(p.isStrict(gel: i + 1)); h.combine(s.turn); h.combine(s.flip)
             h.combine(p.fillPadding); h.combine(p.fillMode); h.combine(p.fillValue); h.combine(s.display.bandsDark)
             let base = h.finalize()
             let rot = p.isStrict(gel: i + 1) ? 0 : s.rotateDeg
             var k = Hasher(); k.combine(base); k.combine(rot)
             let key = k.finalize()
-            var c = stripCache[s.image]
+            var c = stripCache[gel]
             if let old = c, old.base == base, old.rotation != rot {   // only the angle changed: see `refreshCaches`
                 if settle {
                     let w = WorkingImage(source: old.source, project: p.stripProject(i + 1))
                     var n = old
                     n.build.serial += 1
-                    n.key = key; n.rotation = rot; n.working = w; n.dark = w.darkness(bandsDark: s.display.bandsDark); n.viewKey = ""
+                    n.key = key; n.rotation = rot; n.working = w; n.bandsDark = s.display.bandsDark; n.viewKey = ""
                     c = n
+                    changed = true
                 } else {
                     startStripBuild(p, strip: i + 1, rotation: rot, base: base, cache: old)
-                    c = stripCache[s.image]
+                    c = stripCache[gel]
                 }
             } else if c?.base != base {
-                if let failed = stripFailures[s.image], failed.key == key {
+                if let failed = stripFailures[gel], failed.key == key {
                     problems[s.image] = failed.message
                     sizes.append(nil)
                     continue
@@ -490,10 +808,11 @@ final class Workspace {
                         source = try package.decodeStrip(i + 1)   // fails with "Gel N's image (file) can't be read."
                     }
                     let w = WorkingImage(source: source, project: p.stripProject(i + 1))
-                    c = PieceCache(key: key, base: base, rotation: rot, source: source, working: w, dark: w.darkness(bandsDark: s.display.bandsDark))
+                    c = PieceCache(key: key, base: base, rotation: rot, source: source, working: w, bandsDark: s.display.bandsDark)
+                    changed = true
                 } catch {
-                    stripFailures[s.image] = (key, error.localizedDescription)
-                    stripCache[s.image] = nil
+                    stripFailures[gel] = (key, error.localizedDescription)
+                    stripCache[gel] = nil
                     problems[s.image] = error.localizedDescription
                     sizes.append(nil)
                     continue
@@ -501,34 +820,37 @@ final class Workspace {
             }
             guard var cache = c else { sizes.append(nil); continue }
             let d = s.display
-            let vk = "\(cache.key)|\(d.black)|\(d.white)|\(d.gamma)|\(d.invert)"
+            let vk = "\(cache.key)|\(Self.displayKey(d))"
             if vk != cache.viewKey {
-                (cache.view, cache.proxy) = Self.views(of: cache.working, project: p.stripProject(i + 1), enhance: false)
+                cache.views = GelViews(cache.working, project: p.stripProject(i + 1), enhance: false)
                 cache.viewKey = vk
             }
-            stripCache[s.image] = cache
+            stripCache[gel] = cache
             sizes.append(CGSize(width: cache.working.width, height: cache.working.height))
         }
-        let names = Set(p.strips.map(\.image))
-        stripCache = stripCache.filter { names.contains($0.key) }
-        stripFailures = stripFailures.filter { names.contains($0.key) }
+        let gels = Set(p.strips.map(Self.cacheKey)), had = stripCache.count
+        stripCache = stripCache.filter { gels.contains($0.key) }
+        stripFailures = stripFailures.filter { gels.contains($0.key) }
+        if stripCache.count != had { changed = true }
         if sizes != stripSizes { stripSizes = sizes }
         if problems != stripProblems { stripProblems = problems }
+        return changed
     }
 
     /// Makes strip `k`'s pixels for `rotation` in the background (see `startMainBuild`); its old ones are shown turned meanwhile.
     private func startStripBuild(_ p: GelProject, strip k: Int, rotation: Double, base: Int, cache old: PieceCache) {
-        let name = p.strips[k - 1].image
+        let name = Self.cacheKey(p.strips[k - 1])
         var c = old
         guard c.build.shouldStart(for: rotation, redraw: { [weak self] in self?.redraw?() }) else { stripCache[name] = c; return }
         c.build.running = true
         stripCache[name] = c
-        let serial = c.build.serial, project = p.stripProject(k), source = old.source, bandsDark = p.strips[k - 1].display.bandsDark
+        let serial = c.build.serial, project = p.stripProject(k), source = old.source, bandsDark = p.strips[k - 1].display.bandsDark, reduced = viewReduced
         Task.detached(priority: .userInitiated) {
             let w = WorkingImage(source: source, project: project)
-            let dk = w.darkness(bandsDark: bandsDark)
-            let (view, proxy) = Workspace.views(of: w, project: project, enhance: false)
-            let result = RotationBuild.Result(working: w, dark: dk, view: view, proxy: proxy)
+            _ = w.bandMap(bandsDark: bandsDark)
+            let views = GelViews(w, project: project, enhance: false)
+            _ = views.view(reduced: reduced)
+            let result = RotationBuild.Result(working: w, views: views)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 guard var c = self.stripCache[name] else { self.redraw?(); return }
@@ -536,11 +858,10 @@ final class Workspace {
                 if c.build.serial == serial, c.base == base {
                     var h = Hasher(); h.combine(base); h.combine(rotation)
                     c.key = h.finalize(); c.rotation = rotation
-                    c.working = result.working; c.dark = result.dark
+                    c.working = result.working; c.bandsDark = bandsDark
                     let d = project.display
-                    c.viewKey = "\(c.key)|\(d.black)|\(d.white)|\(d.gamma)|\(d.invert)"
-                    c.view = result.view
-                    c.proxy = result.proxy
+                    c.viewKey = "\(c.key)|\(Workspace.displayKey(d))"
+                    c.views = result.views
                     self.cacheRevision += 1
                 }
                 self.stripCache[name] = c
@@ -551,25 +872,45 @@ final class Workspace {
 
     /// Strip `k`'s cached images (1-based), if it decoded.
     func stripWorking(_ k: Int) -> WorkingImage? {
-        k >= 1 && k <= project.strips.count ? stripCache[project.strips[k - 1].image]?.working : nil
+        _ = cacheRevision   // observed: a panel that asks before the pixels are there asks again
+        return k >= 1 && k <= project.strips.count ? stripCache[Self.cacheKey(project.strips[k - 1])]?.working : nil
     }
     func stripDark(_ k: Int) -> GrayImage? {
-        k >= 1 && k <= project.strips.count ? stripCache[project.strips[k - 1].image]?.dark : nil
+        k >= 1 && k <= project.strips.count ? stripCache[Self.cacheKey(project.strips[k - 1])]?.dark : nil
     }
     func stripView(_ k: Int) -> CGImage? {
-        guard k >= 1 && k <= project.strips.count, let c = stripCache[project.strips[k - 1].image], let built = c.view else { return nil }
+        guard k >= 1 && k <= project.strips.count, let c = stripCache[Self.cacheKey(project.strips[k - 1])],
+              let base = c.views?.view(reduced: viewReduced) else { return nil }
         let want = project.isStrict(gel: k) ? 0 : project.strips[k - 1].rotateDeg
         let d = want - c.rotation
-        let base = viewReduced ? c.proxy ?? built : built
         guard abs(d) > 1e-9 else { return base }
         let image = c.preview.image(of: base, key: "\(c.viewKey)|\(viewReduced)", degrees: d, fill: Double(c.working.figureFill))
         return image ?? base
     }
     /// The angle difference being previewed on strip `k` (0 when its pixels are current), for cache keys.
     private func stripPending(_ k: Int) -> Double {
-        guard k >= 1 && k <= project.strips.count, let c = stripCache[project.strips[k - 1].image] else { return 0 }
+        guard k >= 1 && k <= project.strips.count, let c = stripCache[Self.cacheKey(project.strips[k - 1])] else { return 0 }
         return (project.isStrict(gel: k) ? 0 : project.strips[k - 1].rotateDeg) - c.rotation
     }
+    /// What gel `strip`'s pixels were made from (nil = the gel with the lanes): another number whenever its picture changes, for
+    /// what is kept from those pixels outside this file (the band measurements). Nil while the gel can't be read.
+    func pixelKey(_ strip: Int?) -> Int? {
+        guard let k = strip else { return working == nil ? nil : imageKey }
+        return k >= 1 && k <= project.strips.count ? stripCache[Self.cacheKey(project.strips[k - 1])]?.key : nil
+    }
+    /// Gel `strip`'s whole picture as the canvas shows it (its brightness & contrast), every pixel, at the angle its pixels were made.
+    func builtView(_ strip: Int?) -> CGImage? {
+        guard let k = strip else { return mainViews?.view(reduced: false) }
+        return k >= 1 && k <= project.strips.count ? stripCache[Self.cacheKey(project.strips[k - 1])]?.views?.view(reduced: false) : nil
+    }
+
+    // MARK: measuring bands (the rest is in Measure.swift)
+
+    /// What the last click of the Measure tool has to say (no band there, or who made the box), shown in its panel.
+    var measureNote: String?
+    /// The boxes as last measured, and what they were measured from.
+    @ObservationIgnored var measureCache: (key: MeasureKey, rows: [BoxMeasurement])?
+
     /// Every gel's working image by its number, nil for one that can't be read: no gel's picture takes another's place.
     var stripWorkingList: [WorkingImage?] { project.strips.indices.map { stripWorking($0 + 1) } }
 
@@ -595,10 +936,13 @@ final class Workspace {
     }
 
     /// Figure row of a mark in its own piece (nil when that piece isn't in the figure).
-    func figureY(strip: Int?, y: Double) -> Double? { stack.figureY(strip: strip, y: y, inside: false) }
+    func figureY(strip: Int?, y: Double) -> Double? { shownStack.figureY(strip: strip, y: y, inside: false) }
 
     /// The active piece: its working image, view, darkness map, size and brightness & contrast.
-    var activeWorking: WorkingImage? { activeStrip.map { stripWorking($0) } ?? working }
+    var activeWorking: WorkingImage? {
+        _ = cacheRevision
+        return activeStrip.map { stripWorking($0) } ?? working
+    }
     var activeView: CGImage? { activeStrip.map { stripView($0) } ?? displayFull }
     var activeDark: GrayImage? { activeStrip.map { stripDark($0) } ?? dark }
     /// The active gel's working-image size; 0 × 0 while that gel can't be read.
@@ -622,12 +966,12 @@ final class Workspace {
     /// Snapping in whichever piece holds figure point (x, y): that piece, y in its own pixels, and y in the figure. The row
     /// stays inside what that piece shows of its gel, so a mark never ends up where the figure doesn't draw it.
     func snapInFigure(x: Double, y: Double, free: Bool) -> (strip: Int?, y: Double, figureY: Double) {
-        let g = stack
+        let g = shownStack   // a gel on view by itself: only that gel can take the mark
         if g.sideBySide, let piece = g.piece(atFigureX: x, y: y) {   // side by side: the gel under the click, any gel
             let ly = snapped(in: piece, x: x, figureY: y, free: free)
             return (piece.strip, ly, piece.toFigure(x: 0, y: ly).y)
         }
-        guard g.hasStrips, let piece = g.piece(atFigureY: y), let k = piece.strip else {
+        guard g.hasStrips || g.pieces.first?.strip != nil, let piece = g.piece(atFigureY: y), let k = piece.strip else {
             let sy = snappedY(x: x, y: y, free: free)
             return (nil, sy, sy)
         }
@@ -752,22 +1096,31 @@ final class Workspace {
 
     @discardableResult
     private func addGelOrThrow(imageData data: Data, name: String) throws -> Int {
-        let k = try document.addStrip(imageData: data, name: name, undoManager: undoManager)
+        let k = try document.addStrip(imageData: data, name: name, invertRawScan: NewScanSettings.invertsNewScans(defaults), undoManager: undoManager)
         refreshCaches()
         activeStrip = k
         inspectorTab = .figure
         inspectorVisible = true
-        if project.isSideBySide { autoAlign() } else if project.lanes.centers.count >= 2 { autoAlign() } else {
+        if project.linkGroup(of: k) != nil {   // the other channel of a scan already here: the link lines it up, pixel for pixel
+            alignNote = nil
+        } else if project.isSideBySide { autoAlign() } else if project.lanes.centers.count >= 2 { autoAlign() } else {
             alignNote = "Place the lane dividers on \(gelName(nil)), then Auto-align lines this gel up."
         }
         return k
     }
 
     /// Adds each image as a gel at the bottom, in order. The ones that can't be added are told together, by reason.
-    func addGels(_ urls: [URL]) {
+    /// `after`: images opened just before by the same command, to say what there is to know about all of them together.
+    func addGels(_ urls: [URL], after opened: [(name: String, data: Data)] = []) {
+        var added = opened
+        defer { say(Self.openingNote(added)) }
         var reasons: [String] = [], files: [String: [String]] = [:]   // why, in order, and the files each reason is for
         for url in urls {
-            do { try addGelOrThrow(imageData: try Data(contentsOf: url), name: url.lastPathComponent) } catch {
+            do {
+                let data = try Data(contentsOf: url)
+                try addGelOrThrow(imageData: data, name: url.lastPathComponent)
+                added.append((url.lastPathComponent, data))
+            } catch {
                 let why = error.localizedDescription
                 if files[why] == nil { reasons.append(why) }
                 files[why, default: []].append(url.lastPathComponent)
@@ -783,7 +1136,7 @@ final class Workspace {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.png, .tiff, .jpeg, .image]
         panel.allowsMultipleSelection = true
-        panel.message = "Choose the gels to stack under this one, top first"
+        panel.message = project.isSideBySide ? "Choose the gels to add to the right, left one first" : "Choose the gels to stack under this one, top first"
         guard panel.runModal() == .OK else { return }
         addGels(panel.urls)
     }
@@ -822,7 +1175,7 @@ final class Workspace {
         }
         guard project.lanes.centers.count >= 2 else { alignNote = "Place the lane dividers on \(gelName(nil)) first."; return }
         var found: [Int: StripAlign.Result] = [:], refused: [String] = [], advice: [String] = []
-        for k in project.strips.indices.map({ $0 + 1 }) {
+        for k in project.strips.indices.map({ $0 + 1 }) where !linkedWithLanesGel(project, k) {   // those are lined up by the link
             let fit = alignment(project, strip: k)
             if let r = fit?.outcome.result { found[k] = r; if let n = fit?.note { advice.append(n) } }
             else { refused.append(refusalNote(fit?.outcome, strip: k)) }
@@ -868,6 +1221,7 @@ final class Workspace {
         change(&turned, size)
         var found: [Int: StripAlign.Result] = [:], refused: [Int: String] = [:]
         for j in k.map({ [$0] }) ?? turned.strips.indices.map({ $0 + 1 }) {
+            if linkedWithLanesGel(turned, j) { continue }   // it turns with the gel with the lanes and stays lined up with it
             guard let fit = alignment(turned, strip: j) else { continue }
             if let a = fit.outcome.result { found[j] = a } else { refused[j] = refusalNote(fit.outcome, strip: j) }
         }
@@ -888,10 +1242,10 @@ final class Workspace {
     /// that keeps its pixels and would fit better stretched (`StripAlign.fit`).
     private func alignment(_ p: GelProject, strip k: Int) -> (outcome: StripAlign.Outcome, note: String?)? {
         guard !p.isSideBySide, k >= 1, k <= p.strips.count, p.lanes.centers.count >= 2,
-              let src = stripCache[p.strips[k - 1].image]?.source else { return nil }
+              let src = stripCache[Self.cacheKey(p.strips[k - 1])]?.source else { return nil }
         let s = p.strips[k - 1]
         // the cached working image when this gel's pixels are what it was made from, else one made as the edit will have it
-        let cached = stripCache[s.image]
+        let cached = stripCache[Self.cacheKey(s)]
         let w = cached.flatMap { c in
             c.rotation == (p.isStrict(gel: k) ? 0 : s.rotateDeg) && p.stripProject(k).turn == project.strips[k - 1].turn && p.strips[k - 1].flip == project.strips[k - 1].flip
                 && p.isStrict(gel: k) == project.isStrict(gel: k) && p.fillPadding == project.fillPadding && p.fillMode == project.fillMode
@@ -971,22 +1325,37 @@ final class Workspace {
         }
     }
 
-    /// The chosen stacked gel's crop when the Crop tool began (or when the gel was chosen in it), for Esc to put back. The gel with
-    /// the lanes isn't kept: its crop is made as you drag, and Esc just leaves.
-    @ObservationIgnored private var cropBackup: (image: String, left: Double?, right: Double?, top: Double?, bottom: Double?)?
-    private func rememberCrop() {
-        guard tool == .crop, let k = activeStrip, k <= project.strips.count else { cropBackup = nil; return }
-        let s = project.strips[k - 1]
-        cropBackup = (s.image, s.left, s.right, s.top, s.bottom)
+    /// The chosen gel's crop when the Crop tool began (or when the gel was chosen in it), for Esc to put back, and how the gel was
+    /// turned then: once it is turned another way the old crop would be of other pixels.
+    private struct CropBackup {
+        var gel: UUID?   // nil: the gel with the lanes
+        var crop: PixelRect?
+        var left, right, top, bottom: Double?
+        var image: String, turn: Int, flip: GelFlip, angle: Double
+        func isOfTheSamePixels(as b: CropBackup) -> Bool { image == b.image && turn == b.turn && flip == b.flip && angle == b.angle }
     }
+    @ObservationIgnored private var cropBackup: CropBackup?
+    private func cropNow(gel: UUID?) -> CropBackup? {
+        let p = project
+        guard let gel else { return CropBackup(crop: p.crop, image: p.image, turn: p.turn, flip: p.flip, angle: p.rotateDeg) }
+        return p.strips.first { $0.id == gel }.map {
+            CropBackup(gel: gel, left: $0.left, right: $0.right, top: $0.top, bottom: $0.bottom,
+                       image: $0.image, turn: $0.turn, flip: $0.flip, angle: $0.rotateDeg)
+        }
+    }
+    private func rememberCrop() { cropBackup = tool == .crop ? cropNow(gel: chosenGel) : nil }
 
-    /// Esc in the Crop tool: the stacked gel's crop goes back to what it was when the tool began (one undo step), and the tool
-    /// is left. Return leaves it with the crop as dragged.
+    /// Esc in the Crop tool: the gel's crop goes back to what it was when the tool began (one undo step), and the tool is left. Return
+    /// leaves it with the crop as dragged.
     func cancelCrop() {
-        if let b = cropBackup, let i = project.strips.firstIndex(where: { $0.image == b.image }) {
-            let s = project.strips[i]
-            if (s.left, s.right, s.top, s.bottom) != (b.left, b.right, b.top, b.bottom) {
-                edit("Cancel Crop") { p in (p.strips[i].left, p.strips[i].right, p.strips[i].top, p.strips[i].bottom) = (b.left, b.right, b.top, b.bottom) }
+        if let b = cropBackup, let now = cropNow(gel: b.gel), now.isOfTheSamePixels(as: b) {
+            edit("Cancel Crop") { p in
+                if let i = p.strips.firstIndex(where: { $0.id == b.gel }) {
+                    (p.strips[i].left, p.strips[i].right, p.strips[i].top, p.strips[i].bottom) = (b.left, b.right, b.top, b.bottom)
+                } else if p.crop != b.crop {
+                    p.crop = b.crop
+                    sync(&p)
+                }
             }
         }
         cropBackup = nil
@@ -995,7 +1364,22 @@ final class Workspace {
 
     var layout: FigureLayout? {
         guard working != nil else { return nil }
-        return FigureLayoutEngine.layout(project, imageWidth: imageWidth, imageHeight: imageHeight, stack: stack)
+        return layoutMemo.layout(project, width: imageWidth, height: imageHeight, stack: stack)
+    }
+    /// The figure's last layout, and that of a gel on view by itself: typesetting every label takes a millisecond or two, and one mouse
+    /// move asks for the layout a dozen times.
+    @ObservationIgnored private var layoutMemo = LayoutMemo()
+    @ObservationIgnored private var aloneLayoutMemo = LayoutMemo()
+    private struct LayoutMemo {
+        private struct Key: Equatable { var project: GelProject; var width: Int, height: Int; var stack: StackGeometry }
+        private var last: (key: Key, layout: FigureLayout)?
+        mutating func layout(_ p: GelProject, width: Int, height: Int, stack: StackGeometry) -> FigureLayout {
+            let key = Key(project: p, width: width, height: height, stack: stack)
+            if let last, last.key == key { return last.layout }
+            let made = FigureLayoutEngine.layout(p, imageWidth: width, imageHeight: height, stack: stack)
+            last = (key, made)
+            return made
+        }
     }
 
     var geometry: LaneGeometry? {
@@ -1003,31 +1387,35 @@ final class Workspace {
         return GelOps.geometry(project, imageWidth: s.width, imageHeight: s.height, gel: laneGel)
     }
 
-    // What the canvas shows: the stacked figure, or (a gel view of the gel with the lanes) that gel as a figure of its own,
-    // its marks only, as if it were the only gel. The stacked gel on view is drawn whole (see CanvasView).
-    private var lanesGelAlone: Bool { showsGel && activeStrip == nil }
+    // What the canvas shows: the stacked figure, or (a gel view) the chosen gel as a small figure of its own, its marks only, as
+    // if it were the only gel (GelKit's `StackGeometry.alone`). Every gel is shown that way, so they all look alike: a stacked gel
+    // keeps the figure pixels it has in the whole figure, so its marks, snapping and drags are worked out as there.
     var shownStack: StackGeometry {
-        guard lanesGelAlone else { return stack }
-        var alone = project
-        alone.arrangement = .topToBottom   // on its own it is a figure of its own, drawn in its own pixels
-        return StackGeometry(project: alone, mainWidth: imageWidth, mainHeight: imageHeight, stripSizes: [])
+        guard showsGel, let alone = StackGeometry.alone(activeStrip, project: project, mainWidth: imageWidth, mainHeight: imageHeight,
+                                                         stripSizes: stripSizeList) else { return stack }
+        return alone
     }
     var shownLayout: FigureLayout? {
-        guard lanesGelAlone else { return layout }
-        return working == nil ? nil : FigureLayoutEngine.layout(project, imageWidth: imageWidth, imageHeight: imageHeight)
+        guard showsGel else { return layout }
+        return working == nil ? nil : aloneLayoutMemo.layout(project, width: imageWidth, height: imageHeight, stack: shownStack)
     }
     var shownImage: CGImage? {
-        guard lanesGelAlone, let full = displayFull else { return displayCropped }
-        return cropped(full, crop)
+        guard showsGel else { return displayCropped }
+        guard let k = activeStrip else { return displayFull.flatMap { cropped($0, crop) } }
+        let g = shownStack
+        guard g.piece(strip: k) != nil else { return displayCropped }   // that gel can't be read: the figure is all there is
+        let c = stripCache[Self.cacheKey(project.strips[k - 1])]
+        let key = "\(Self.cacheKey(project.strips[k - 1]))|\(c?.viewKey ?? "")|\(stripPending(k))|\(viewReduced)|\(g)"
+        if key != aloneKey {
+            // the views by gel number, only this gel's there: its piece is the only one drawn
+            let views: [CGImage?] = [nil] + project.strips.indices.map { $0 + 1 == k ? stripView(k) : nil }
+            aloneImage = StripStack.viewImage(views: views, stack: g, reduceBy: viewReduced ? reduceFactor : 1)
+            aloneKey = key
+        }
+        return aloneImage
     }
-
-    /// Row `y` of gel `strip` (nil = the gel with the lanes) in its own pixels, snapped to a band at its column `x` (also its
-    /// own pixels) unless snapping is off or `free`; kept inside the rows the figure shows of it.
-    func snapInGel(strip: Int?, x: Double, y: Double, free: Bool) -> Double {
-        let scale = project.isSideBySide ? 1 : strip.map { project.effectiveAlignment($0).scale } ?? 1
-        let base = project.isSideBySide ? project.lanes(ofGel: strip).width : project.lanes.width
-        return markRow(strip: strip, x: x, y: y, laneWidth: (base > 0 ? base : 100) * scale, free: free)
-    }
+    @ObservationIgnored private var aloneKey: String?
+    @ObservationIgnored private var aloneImage: CGImage?
 
     var crop: PixelRect { project.effectiveCrop(width: imageWidth, height: imageHeight) }
 
@@ -1047,7 +1435,7 @@ final class Workspace {
     }
     @ObservationIgnored private var croppedCache: (source: CGImage, rect: CGRect, image: CGImage?)?
 
-    /// How many image pixels the reduced pictures take for one: the factor of the biggest gel (see `displayProxy`).
+    /// How many image pixels the reduced pictures take for one: the factor of the biggest gel (see `GelViews`).
     var reduceFactor: Double {
         let sides = [max(imageWidth, imageHeight)] + stripSizes.compactMap { $0.map { Int(max($0.width, $0.height)) } }
         return Double(max(1, ((sides.max() ?? 0) + RotationPreview.maxSide - 1) / RotationPreview.maxSide))
@@ -1057,10 +1445,11 @@ final class Workspace {
     /// view" is on.
     var displayCropped: CGImage? {
         guard let full = displayFull else { return nil }
-        let g = stack
+        var g = stack
         guard g.hasStrips else { return cropped(full, crop) }
+        if storesLineAsGray { let v = g.separatorColor.gray; g.separatorColor = SeparatorColor(red: v, green: v, blue: v) }
         let turning = ([mainPending] + project.strips.indices.map { stripPending($0 + 1) }).map { String($0) }.joined(separator: ",")
-        let key = "\(viewKey ?? "")|\(project.strips.map { stripCache[$0.image]?.viewKey ?? "" })|\(turning)|\(viewReduced)|\(g)"
+        let key = "\(viewKey ?? "")|\(project.strips.map { stripCache[Self.cacheKey($0)]?.viewKey ?? "" })|\(turning)|\(viewReduced)|\(g)"
         if key != composedKey {
             composed = StripStack.viewImage(views: [full] + project.strips.indices.map { stripView($0 + 1) }, stack: g,
                                             reduceBy: viewReduced ? reduceFactor : 1)
@@ -1069,14 +1458,150 @@ final class Workspace {
         return composed
     }
 
+    /// Whether an export stores the line between gels as a gray, whatever its color: the figure takes the storage of the gels that keep
+    /// their original pixels, and with no color gel among them all that is gray (GelKit's `StripStack.figureImage`).
+    private var storesLineAsGray: Bool {
+        let p = project
+        guard !p.separatorColor.isGray else { return false }
+        let gels: [Int?] = [nil] + p.strips.indices.map { $0 + 1 }
+        func source(_ k: Int?) -> SourceImage? { (k == nil ? working : stripWorking(k!))?.source }
+        return gels.contains { p.isStrict(gel: $0) && source($0) != nil } && !gels.contains { source($0)?.isColor == true }
+    }
+
     // MARK: edits
 
+    /// Every edit, live or not, then goes to the gels linked with the one it changed (GelKit's `followingLinks`), in the same step.
+    /// One that linked gels can't follow (a rotation while one keeps its original pixels) changes nothing, and `linkNote` says why.
     func edit(_ name: String, _ change: (inout GelProject) -> Void) {
-        if typingQuickLabels { finishQuickLabels(normalize: false) }   // close the typing run first: clean undo
-        document.edit(name, undoManager: undoManager, change)
+        if inTyping, typingRun?.last == document.project {   // another keystroke in the field: its step grows
+            let before = project, acting = activeStrip
+            var next = before
+            change(&next)
+            followLinks(&next, before: before, acting: acting)
+            if next != before { document.project = next }
+            return
+        }
+        if !inTyping { finishTyping() }
+        if typingQuickLabels { finishQuickLabels(normalize: false, beforeAnotherStep: true) }   // close the typing run first: clean undo
+        let before = project, acting = activeStrip
+        document.edit(name, undoManager: undoManager) { p in
+            change(&p)
+            followLinks(&p, before: before, acting: acting)
+        }
     }
-    func live(_ name: String? = nil, _ change: (inout GelProject) -> Void) { document.live(name, change) }
+    func live(_ name: String? = nil, _ change: (inout GelProject) -> Void) {
+        finishTyping()
+        // (taken first: inside, `p` is the document's own project, which mustn't be read while it is being changed)
+        let before = project, acting = activeStrip
+        document.live(name) { p in
+            change(&p)
+            followLinks(&p, before: before, acting: acting)
+        }
+    }
+
+    /// The typing going on in one of the inspector's text fields: which field, and the project as the last keystroke left it.
+    @ObservationIgnored private(set) var typingRun: (field: String, last: GelProject?)?
+    @ObservationIgnored private var inTyping = false
+    @ObservationIgnored private var typingPause: Task<Void, Never>?
+
+    /// A keystroke in the inspector's text field `field` (any name of its own). The first one's edit, made by `action`, is an undo step
+    /// as usual, and the next ones add to that step, so one Undo takes back what was typed. A pause, another field, any other command
+    /// or change, or saving starts a new step.
+    func typing(_ field: String, _ action: () -> Void) {
+        if typingRun?.field != field || Self.keyDocumentIsSaved { typingRun = (field, nil) }
+        let before = project
+        inTyping = true
+        action()
+        inTyping = false
+        // (a first keystroke that changed nothing made no step to add to)
+        typingRun = (field, typingRun?.last == nil && project == before ? nil : project)
+        typingPause?.cancel()
+        typingPause = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            self?.finishTyping()
+        }
+    }
+
+    /// The document being typed in has nothing left to save: only an undo step of its own marks it as changed again.
+    private static var keyDocumentIsSaved: Bool {
+        (NSApp?.keyWindow?.windowController?.document as? NSDocument)?.isDocumentEdited == false
+    }
+
+    /// Ends a typing run in one of those fields: what is typed next is another step.
+    func finishTyping() {
+        typingRun = nil
+        typingPause?.cancel()
+        typingPause = nil
+    }
+
     func endGesture(_ name: String) { document.endGesture(name, undoManager: undoManager) }
+
+    /// `p` (the project as an edit left it) with the linked gels made like the one that changed since `before`; back to `before`
+    /// when they can't follow.
+    private func followLinks(_ p: inout GelProject, before: GelProject, acting: Int?) {
+        guard p.hasLinks else { return }
+        do { p = try p.followingLinks(from: before, acting: acting, fileSize: fileSizes(p)) } catch {
+            p = before
+            linkNote = error.localizedDescription
+            linkNoteState = Self.linkState(before)
+        }
+    }
+
+    /// Each gel's size as stored in its file, by its number in `p` (nil = the gel with the lanes), from the decoded images.
+    private func fileSizes(_ p: GelProject) -> GelFileSizes {
+        let main = source.map { (width: $0.width, height: $0.height) }
+        let strips = p.strips.map { s in stripCache[Self.cacheKey(s)].map { (width: $0.source.width, height: $0.source.height) } }
+        return { g in g.map { k in k >= 1 && k <= strips.count ? strips[k - 1] : nil } ?? main }
+    }
+
+    /// Why the last change to linked gels wasn't made (shown under the link switch and in Rotate), until another gel is chosen.
+    var linkNote: String?
+
+    /// The link switch of overlay `k`: on makes the other two gels like the red one (the green one when the red one is gone) and keeps
+    /// them so; off lets each go its own way again. One undo step.
+    func setLinked(_ on: Bool, overlay k: Int) {
+        guard k >= 1, k <= project.strips.count, let o = project.strips[k - 1].overlay, o.linked != on else { return }
+        linkNote = nil
+        edit(on ? "Link Gels" : "Unlink Gels") { $0.strips[k - 1].overlay?.linked = on }
+        refreshCaches()
+    }
+
+    /// The gels gel `g` (nil = the gel with the lanes) can be linked with as the same scan: the other gray gels whose files have its
+    /// pixel size, top to bottom.
+    func sameScanCandidates(of g: Int?) -> [Int?] {
+        let all = grayGels
+        guard let me = all.first(where: { $0.strip == g }) else { return [] }
+        return all.filter { $0.strip != g && $0.width == me.width && $0.height == me.height }.map(\.strip)
+    }
+
+    /// The gel picked in the "Same scan as" picker while the switch is off, by the chosen gel's image (view state, never saved).
+    var sameScanPick: [String: String] = [:]
+
+    /// The "Same scan as" switch of gel `g`: `.some(other)` links it with `other` as the same scan, `.none` unlinks it (whichever of
+    /// the two names the other). Whichever gel it is turned on from, the gel with the lanes (else the higher one) is the reference:
+    /// the other is made like it (geometry, ticks and, side by side, lanes; `GelProject.sameScanReference`). One undo step, "Link
+    /// Scans" or "Unlink Scans". Refused, as the overlay link is, when a gel keeps its original pixels and would have to rotate
+    /// (`linkNote` says why).
+    func setSameScan(_ other: Int??, gel g: Int?) {
+        guard g == nil || (g! >= 1 && g! <= project.strips.count) else { return }
+        linkNote = nil
+        let now = project.sameScanLinked(with: g)
+        let linking: Bool
+        if case .some(let o) = other {
+            guard sameScanCandidates(of: g).contains(o) else { return }
+            if case .some(let current) = now, current == o { return }
+            linking = true
+        } else {
+            guard case .some = now else { return }
+            linking = false
+        }
+        edit(linking ? "Link Scans" : "Unlink Scans") { p in p.setSameScanNames(gel: g, as: other) }
+        refreshCaches()
+    }
+
+    /// Whether strip `k` is linked with the gel with the lanes, so it is lined up with it by the link, never by Auto-align.
+    private func linkedWithLanesGel(_ p: GelProject, _ k: Int) -> Bool { p.linkGroup(of: k)?.members.contains(nil) == true }
 
     private func sync(_ p: inout GelProject) {
         let s = laneGelSize
@@ -1152,7 +1677,17 @@ final class Workspace {
     }
 
     // ladder ticks
-    var preset: LadderPreset? { LadderLibrary.all().first { $0.id == presetID } }
+    /// The library's ladder the figure has, always read from the project, so it is right after an undo, another figure or an LLM's
+    /// edit too. Nil for a ladder that isn't in the library (edited sizes, or one made elsewhere): no other ladder's name or table
+    /// stands in for it. A figure without a ladder yet starts with the last one chosen.
+    var preset: LadderPreset? {
+        let all = LadderLibrary.all()
+        if let name = project.ladder?.name { return all.first { $0.displayName == name } }
+        let last = defaults.string(forKey: "lastLadderPreset") ?? "thermo-pageruler-prestained"
+        guard let pr = all.first(where: { $0.id == last }) else { return nil }
+        if let sizes = project.ladder?.sizes, !pr.has(sizes: sizes) { return nil }   // a list without a name, and not this ladder's
+        return pr
+    }
 
     /// Row `y` of the gel with the lanes, inside its crop, snapped to a band at column `x`.
     func snappedY(x: Double, y: Double, free: Bool) -> Double {
@@ -1171,7 +1706,7 @@ final class Workspace {
             if let pr = preset, p.ladder?.name == nil {
                 p.ladder?.name = pr.displayName; p.ladder?.unit = pr.unit
                 if p.ladder?.sizes == nil {
-                    let sys = pr.system(named: UserDefaults.standard.string(forKey: "lastGelSystem")) ?? pr.systems.first
+                    let sys = pr.system(named: defaults.string(forKey: "lastGelSystem")) ?? pr.systems.first
                     p.ladder?.sizes = sys?.sizes ?? pr.sizes
                     p.ladder?.system = sys?.name
                 }
@@ -1180,17 +1715,61 @@ final class Workspace {
         return newID
     }
 
+    /// What the last Find Bands did, shown under its button.
+    var ladderFindNote: String? { didSet { if ladderFindNote != nil { ladderNoteState = ladderState } } }
+    /// What Find Lanes did, under its button.
+    var laneFindNote: String? { didSet { if laneFindNote != nil { laneNoteState = laneState } } }
+
+    /// The lane Find Bands searches: the ladder's own once it has ticks, else the one asked for.
+    func ladderFindLane(_ asked: Int) -> Int {
+        guard let l = project.ladder, !l.bands.isEmpty else { return min(max(asked, 1), max(1, project.laneCount)) }
+        return l.lane
+    }
+
+    /// Ticks every band found in lane `lane` of the chosen gel and guesses the sizes top-down from the ladder's list. All of
+    /// it is a suggestion: the sizes are marked as guesses, and confirmed sizes are never re-assigned.
+    func findLadderBands(lane: Int) {
+        let k = activeStrip
+        guard let map = k == nil ? dark : stripDark(k!), let size = gelSize(k) else {
+            ladderFindNote = "That gel's picture isn't loaded."
+            return
+        }
+        let rows = project.figureRows(strip: k, width: size.width, height: size.height)
+        let sizes = ladderSizes, mid = (crop.x0 + crop.x1) / 2
+        guard GelOps.laneColumns(project, strip: k, lane: ladderFindLane(lane)) != nil else {
+            ladderFindNote = "Place the lanes first: there is no lane \(ladderFindLane(lane)) yet."
+            return
+        }
+        var result: GelOps.FoundLadder?
+        edit("Find Ladder Bands") { p in
+            result = GelOps.findLadderBands(&p, dark: map, strip: k, lane: lane, sizes: sizes, rows: rows, gelCenterX: mid)
+            if let pr = preset, p.ladder != nil, p.ladder?.name == nil {
+                p.ladder?.name = pr.displayName; p.ladder?.unit = pr.unit
+                if p.ladder?.sizes == nil {
+                    let sys = pr.system(named: defaults.string(forKey: "lastGelSystem")) ?? pr.systems.first
+                    p.ladder?.sizes = sys?.sizes ?? pr.sizes
+                    p.ladder?.system = sys?.name
+                }
+            }
+        }
+        ladderFindNote = result?.summary(sizes: sizes.count)
+    }
+
     /// A size the user chose, so it's no longer a guess. Something that isn't a size (zero, negative, not a number) is no size.
     func setTick(_ id: UUID, size: Double?, ignore: Bool? = nil) {
+        edit("Set Band Size") { p in Self.setTick(&p, id, size: size, ignore: ignore) }
+    }
+
+    /// The same on any project (an editor's figure may not be the one on view any more). With a size it is a ladder band, also one that
+    /// was marked as none.
+    static func setTick(_ p: inout GelProject, _ id: UUID, size: Double?, ignore: Bool? = nil) {
+        guard let i = p.ladder?.bands.firstIndex(where: { $0.id == id }) else { return }
         let size = size.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
-        edit("Set Band Size") { p in
-            guard let i = p.ladder?.bands.firstIndex(where: { $0.id == id }) else { return }
-            p.ladder!.bands[i].size = size
-            p.ladder!.bands[i].auto = false
-            if let ignore {
-                p.ladder!.bands[i].ignore = ignore
-                if ignore { p.ladder!.bands[i].size = nil }
-            }
+        p.ladder!.bands[i].size = size
+        p.ladder!.bands[i].auto = false
+        if let ignore = ignore ?? (size == nil ? nil : false) {
+            p.ladder!.bands[i].ignore = ignore
+            if ignore { p.ladder!.bands[i].size = nil }
         }
     }
 
@@ -1205,7 +1784,7 @@ final class Workspace {
     var ladderSizes: [Double] {
         if let s = project.ladder?.sizes { return s }
         guard let pr = preset else { return [] }
-        let key = project.ladder?.system ?? UserDefaults.standard.string(forKey: "lastGelSystem")
+        let key = project.ladder?.system ?? defaults.string(forKey: "lastGelSystem")
         return (pr.system(named: key) ?? pr.systems.first)?.sizes ?? pr.sizes
     }
 
@@ -1227,24 +1806,20 @@ final class Workspace {
         edit("Edit Ladder Sizes") { p in
             if p.ladder == nil { p.ladder = Ladder(unit: preset?.unit ?? "kDa") }
             p.ladder!.sizes = sizes.isEmpty ? nil : sizes
-            if let pr = preset, sizes != pr.sizes { p.ladder!.name = "Custom (from \(pr.displayName))" }
+            if let pr = preset, !pr.has(sizes: sizes) { p.ladder!.name = "Custom (from \(pr.displayName))" }
         }
     }
 
-    /// Switches the size list to a preset's (its first gel system when it has several). Existing ticks keep their
-    /// sizes until you assign again.
+    /// Switches the ladder to another one of the library (its first gel system when it has several). Ticks that are there take its sizes
+    /// top-down, as guesses: the ones they had, typed ones too, belong to the ladder it was. The ladder the figure has changes nothing.
     func choosePreset(_ id: String) {
-        presetID = id
-        UserDefaults.standard.set(id, forKey: "lastLadderPreset")
-        guard let pr = preset else { return }
-        let lastSystem = UserDefaults.standard.string(forKey: "lastGelSystem")
+        guard let pr = LadderLibrary.preset(id: id), project.ladder?.name != pr.displayName else { return }
+        let lastSystem = defaults.string(forKey: "lastGelSystem")
+        defaults.set(id, forKey: "lastLadderPreset")
         edit("Choose Ladder") { p in
             if p.ladder == nil { p.ladder = Ladder() }
-            p.ladder!.name = pr.displayName
-            p.ladder!.unit = pr.unit
-            let sys = pr.system(named: p.ladder!.system) ?? pr.system(named: lastSystem) ?? pr.systems.first
-            p.ladder!.sizes = sys?.sizes ?? pr.sizes
-            p.ladder!.system = sys?.name
+            p.ladder!.system = (pr.system(named: p.ladder!.system) ?? pr.system(named: lastSystem))?.name
+            GelOps.applyPreset(&p, pr)
         }
     }
 
@@ -1254,7 +1829,7 @@ final class Workspace {
     /// Apparent sizes for another gel/buffer. Ticks are relabelled band for band.
     func chooseSystem(_ id: String) {
         guard let pr = preset, let sys = pr.systems.first(where: { $0.id == id }) else { return }
-        UserDefaults.standard.set(sys.name, forKey: "lastGelSystem")
+        defaults.set(sys.name, forKey: "lastGelSystem")
         edit("Gel & Buffer") { p in GelOps.applySystem(&p, preset: pr, system: sys) }
     }
 
@@ -1283,8 +1858,10 @@ final class Workspace {
                                  sizes: sizes, notes: "Saved from a GelScribe project"))
         do {
             try LadderLibrary.saveUser(mine)
-            presetID = id
-            edit("Name Ladder") { p in p.ladder?.name = name }
+            edit("Name Ladder") { p in
+                if p.ladder == nil { p.ladder = Ladder(unit: preset?.unit ?? "kDa"); p.ladder!.sizes = sizes }
+                p.ladder!.name = name
+            }
         } catch { problem = Problem(title: "Can't save the ladder", message: error.localizedDescription) }
     }
 
@@ -1318,14 +1895,22 @@ final class Workspace {
     /// Live, while a tick is dragged to figure row `fy`, snapping at figure column `x`: it stays in its own piece.
     func dragTick(_ id: UUID, x: Double, figureY fy: Double, free: Bool) {
         guard let b = project.ladder?.bands.first(where: { $0.id == id }) else { return }
+        let stack = shownStack
         if stack.sideBySide, let piece = stack.piece(strip: b.strip) {   // snaps in that gel's own ladder lane
-            let own = project.ladderLaneX(gel: b.strip, lane: project.ladder?.lane ?? 1)
-            moveTick(id, y: snapped(in: piece, x: own.map { piece.toFigure(x: $0.x, y: 0).x } ?? x, figureY: fy, free: free))
+            moveTick(id, y: snapped(in: piece, x: laneX(project.ladder?.lane ?? 1, in: piece, figureY: fy) ?? x, figureY: fy, free: free))
             return
         }
         guard let k = b.strip else { moveTick(id, y: snappedY(x: x, y: fy, free: free)); return }
         guard let piece = stack.piece(strip: k) else { return }
         moveTick(id, y: snapped(in: piece, x: x, figureY: fy, free: free))
+    }
+
+    /// The figure column of lane `n`'s middle at figure row `fy`, on the gel `piece` shows: a tilted lane isn't where it is at the top.
+    private func laneX(_ n: Int, in piece: StackGeometry.Piece, figureY fy: Double) -> Double? {
+        guard let size = gelSize(piece.strip) else { return nil }
+        let y = piece.toPiece(x: 0, y: fy).y
+        return GelOps.laneColumns(project, strip: piece.strip, lane: n, atY: y, width: size.width, height: size.height)
+            .map { piece.toFigure(x: $0.x, y: y).x }
     }
 
     func deleteTick(_ id: UUID) {
@@ -1344,8 +1929,9 @@ final class Workspace {
 
     /// The gel under figure row `fy`, and that row in its own pixels (kept inside the rows it shows).
     private func gelRow(atFigureY fy: Double) -> (strip: Int?, y: Double)? {
-        let g = stack
-        guard let piece = g.sideBySide ? g.pieces.first(where: { project.isLadderLabelGel($0.strip) }) : g.piece(atFigureY: fy) else { return nil }
+        let g = shownStack   // a gel on view by itself: the label goes on that gel
+        let gels = g.pieces.map(\.strip)
+        guard let piece = g.sideBySide ? g.pieces.first(where: { project.isLadderLabelGel($0.strip, among: gels) }) : g.piece(atFigureY: fy) else { return nil }
         return (piece.strip, clampedY(piece.toPiece(x: 0, y: fy).y, strip: piece.strip).rounded())
     }
 
@@ -1372,10 +1958,11 @@ final class Workspace {
     // names
     /// A name at `y` in its piece's own pixels (`strip` nil = the main image).
     @discardableResult
-    func addName(y: Double, text: String = "", strip: Int? = nil) -> UUID {
+    /// `live`: not a step yet, but part of one that `endGesture` makes once the name is typed.
+    func addName(y: Double, text: String = "", strip: Int? = nil, live isLive: Bool = false) -> UUID {
         let side: LadderSide = project.ladder?.side == .right ? .left : .right
         let a = BandAnnotation(y: clampedY(y, strip: strip), text: text, marker: .arrow, side: side, strip: strip)
-        edit("Add Band Name") { p in p.annotations.append(a) }
+        if isLive { live("Add Band Name") { p in p.annotations.append(a) } } else { edit("Add Band Name") { p in p.annotations.append(a) } }
         return a.id
     }
 
@@ -1405,10 +1992,11 @@ final class Workspace {
     /// Live, while a name is dragged to figure row `fy`, snapping at figure column `x`: it stays in its own piece.
     func dragName(_ id: UUID, x: Double, figureY fy: Double, free: Bool) {
         guard let a = project.annotations.first(where: { $0.id == id }) else { return }
+        let stack = shownStack
         if stack.sideBySide, let piece = stack.piece(strip: a.strip) {   // snaps in the lane of that gel next to the edge the name is on
-            let c = project.lanes(ofGel: a.strip).centers
-            let own = a.side == .left ? c.first : c.last
-            moveName(id, y: snapped(in: piece, x: own.map { piece.toFigure(x: $0, y: 0).x } ?? x, figureY: fy, free: free))
+            let lanes = project.laneNumbers(ofGel: a.strip)
+            let own = lanes.isEmpty ? nil : laneX(a.side == .left ? lanes.lowerBound : lanes.upperBound - 1, in: piece, figureY: fy)
+            moveName(id, y: snapped(in: piece, x: own ?? x, figureY: fy, free: free))
             return
         }
         guard let k = a.strip else { moveName(id, y: snappedY(x: x, y: fy, free: free)); return }
@@ -1427,15 +2015,15 @@ final class Workspace {
     /// Takes a name off the recent list (a typo, a protein you're done with).
     func forget(name: String) {
         recentNames.removeAll { $0 == name }
-        UserDefaults.standard.set(recentNames, forKey: "recentNames")
+        defaults.set(recentNames, forKey: "recentNames")
     }
 
-    private func remember(name: String) {
+    func remember(name: String) {
         // a finished name replaces any partial versions of it
         recentNames.removeAll { $0 == name || (name.hasPrefix($0) && $0.count < name.count) }
         recentNames.insert(name, at: 0)
         recentNames = Array(recentNames.prefix(10))
-        UserDefaults.standard.set(recentNames, forKey: "recentNames")
+        defaults.set(recentNames, forKey: "recentNames")
     }
 
     // rotation & fill (not strict: rotating resamples the gel)
@@ -1445,11 +2033,27 @@ final class Workspace {
     func setRotation(_ degrees: Double) {
         let d = min(max(degrees, -45), 45)
         guard let size = gelSize(activeStrip) else { return }   // a gel that can't be read has no picture to turn
+        if refuseLinkedRotation(to: d) { return }
         if let k = activeStrip {
             edit("Rotate Gel") { p in GelOps.setStripRotation(&p, strip: k, degrees: d, width: size.width, height: size.height) }
             return
         }
         edit("Rotate") { p in GelOps.setRotation(&p, degrees: d, imageWidth: size.width, imageHeight: size.height) }
+    }
+
+    /// Whether rotating the chosen gel to `degrees` is refused because it is linked with gels of which one keeps its original pixels; the
+    /// note says so (in Rotate, under the link switch, and in the status pill).
+    private func refuseLinkedRotation(to degrees: Double) -> Bool {
+        guard degrees != 0, let why = project.linkedRotationProblem(gel: activeStrip) else { return false }
+        sayLinkProblem(why)
+        return true
+    }
+
+    /// Why linked gels can't do what was asked: under the link switch, in Rotate and in the status pill.
+    private func sayLinkProblem(_ why: String) {
+        linkNote = why
+        linkNoteState = Self.linkState(project)
+        sayAboutTool(why)
     }
 
     /// Whether the chosen gel (the one on view, in a gel view) keeps its original pixels.
@@ -1461,6 +2065,18 @@ final class Workspace {
         let each = [project.isStrict(gel: nil)] + project.strips.indices.map { project.isStrict(gel: $0 + 1) }
         return each.allSatisfy { $0 } ? .all : each.contains(true) ? .some : .none
     }
+    /// For the Export tab, when the figure mixes gels that keep their original pixels with gels whose brightness & contrast go into the
+    /// file: which ones those are, since gels that look alike on screen can then come out different. Nil otherwise.
+    var mixedContrastNote: String? {
+        let p = project
+        guard !showsGel, pixelsKept == .some else { return nil }
+        let adjusted = p.stackOrder.filter { k in
+            !p.isStrict(gel: k) && !(k.map { p.strips[$0 - 1].display } ?? p.display).isIdentity
+        }.map { gelName($0) }
+        guard !adjusted.isEmpty else { return nil }
+        let names = adjusted.count == 1 ? adjusted[0] : adjusted.dropLast().joined(separator: ", ") + " and " + adjusted.last!
+        return "\(names) \(adjusted.count == 1 ? "is" : "are") adjusted and can differ in contrast from the gels with Keep original pixels on (Figure tab)."
+    }
     /// Some gel keeps its original pixels (so resampling the export, or anything else that changes them, asks first).
     var anyKeepsOriginal: Bool { pixelsKept != .none }
 
@@ -1468,7 +2084,9 @@ final class Workspace {
     /// size known) stay where they are when it changes.
     func setStrict(_ on: Bool) { setStrict(on, gel: activeStrip) }
 
+    /// Refused, with the reason in `linkNote`, for a gel linked with gels that are rotated: it would turn back without them.
     func setStrict(_ on: Bool, gel k: Int?) {
+        if on, let why = project.strictProblem(gel: k) { sayLinkProblem(why); return }
         let sizes = stripSizeList
         edit(on ? "Keep Original Pixels" : "Adjust Pixels") { p in
             // each gel has its own switch: the gels of an older project that follow the lanes gel keep what they were doing
@@ -1502,6 +2120,7 @@ final class Workspace {
         guard hypot(b.x - a.x, b.y - a.y) > 20 else { return }
         let delta = GelOps.levelingAngle(from: (Double(a.x), Double(a.y)), to: (Double(b.x), Double(b.y)))
         guard abs(delta) >= 0.01 else { return }
+        if refuseLinkedRotation(to: activeRotation + delta) { return }   // before asking about Keep original pixels: that alone won't do
         if activeStrict { pendingStraighten = delta; return }
         setRotation(activeRotation + delta)
     }
@@ -1530,49 +2149,136 @@ final class Workspace {
 
     @ObservationIgnored private var statsKey: String?
     @ObservationIgnored private var statsCache: GelStats?
+    @ObservationIgnored private var channelStatsKey: String?
+    @ObservationIgnored private var channelStatsCache: GelStats?
+
+    /// What the active piece's statistics were made from: its pixels and the part of it the figure shows.
+    private var activeStatsKey: String {
+        let c = activeStripRect ?? crop
+        // the pixels' key says which image they are of; a gel's number would not (another gel takes it when one is removed)
+        let pieceKey = activeStrip.map { "gel|\(stripCache[Self.cacheKey(project.strips[$0 - 1])]?.key ?? 0)" } ?? "main|\(imageKey ?? 0)"
+        return "\(pieceKey)|\(c.x0),\(c.y0),\(c.x1),\(c.y1)"
+    }
+
     /// The active piece's values inside what the figure shows of it, kept until its pixels or crop change.
     var gelStats: GelStats? {
         _ = cacheRevision   // observed: the histogram follows pixels that were made in the background
         guard let w = activeWorking else { return nil }
-        let c = activeStripRect ?? crop
-        let pieceKey = activeStrip.map { "\($0)|\(stripCache[project.strips[$0 - 1].image]?.key ?? 0)" } ?? "main|\(imageKey ?? 0)"
-        let key = "\(pieceKey)|\(c.x0),\(c.y0),\(c.x1),\(c.y1)"
-        if key != statsKey { statsCache = w.gelStats(crop: c); statsKey = key }
+        let key = activeStatsKey
+        if key != statsKey { statsCache = w.gelStats(crop: activeStripRect ?? crop); statsKey = key }
         return statsCache
     }
 
-    /// "5–503 of 65535"
+    /// The statistics Brightness & Contrast works from: the chosen channel's own for a colour gel, else `gelStats`.
+    var contrastStats: GelStats? {
+        guard let i = contrastChannel.index else { return gelStats }
+        _ = cacheRevision
+        guard let w = activeWorking else { return nil }
+        let key = activeStatsKey + "|channel \(i)"
+        if key != channelStatsKey { channelStatsCache = w.channelStats(i, crop: activeStripRect ?? crop); channelStatsKey = key }
+        return channelStatsCache ?? gelStats
+    }
+
+    /// The active gel is a colour image (its channels can have ranges of their own).
+    var activeIsColor: Bool { activeWorking?.source.isColor == true }
+
+    /// What `channelChoice` is remembered under: the gel's image, as `activeStrip` is.
+    private var activeGelKey: String { activeStrip.map { "gel " + Self.cacheKey(project.strips[$0 - 1]) } ?? "lanes" }
+
+    /// The channel Brightness & Contrast reads and sets: All for a gray gel; for a colour gel the one chosen on it, else the first
+    /// channel with a range of its own (Red for an overlay), else All.
+    var contrastChannel: ContrastChannel {
+        get {
+            guard activeIsColor else { return .all }
+            if let c = channelChoice, c.gel == activeGelKey { return c.channel }
+            let ch = activeDisplay.channels
+            return ch.red != nil ? .red : ch.green != nil ? .green : ch.blue != nil ? .blue : .all
+        }
+        set { channelChoice = (activeGelKey, newValue) }
+    }
+
+    /// The active gel's display settings as the controls show them: with a channel chosen, its black and white (the shared ones
+    /// while it has none of its own); gamma and invert are always the shared ones.
+    var contrastDisplay: DisplaySettings {
+        var d = activeDisplay
+        if let i = contrastChannel.index, let l = d.channels[i] { d.black = l.black; d.white = l.white }
+        return d
+    }
+
+    /// `contrastDisplay` as the pixels are drawn, for the line over the histogram: a channel can be inverted by itself (an overlay's).
+    var histogramDisplay: DisplaySettings {
+        var d = contrastDisplay
+        if let i = contrastChannel.index, activeDisplay.channels[i]?.invert == true { d.invert.toggle() }
+        return d
+    }
+
+    /// "5–503 of 65535", for the channel chosen.
     var displayRangeText: String {
-        let s = valueScale, r = activeDisplay.range(in: s)
+        let s = valueScale, r = contrastDisplay.range(in: s)
         return "\(s.format(r.min))–\(s.format(r.max)) of \(s.format(s.maxValue))"
     }
 
+    /// The range exports record: every channel's for a colour gel with ranges of its own ("red 6–23424, green 4–369, blue 0–65535
+    /// of 65535"), else as `displayRangeText` of the shared range.
+    var exportRangeText: String {
+        let d = activeDisplay, s = valueScale
+        guard activeIsColor, !d.channels.isEmpty else {
+            let r = d.range(in: s)
+            return "\(s.format(r.min))–\(s.format(r.max)) of \(s.format(s.maxValue))"
+        }
+        return String(ExportInfo.rangeText(d, in: s, color: true).dropFirst("display range ".count))
+    }
+
     /// One brightness & contrast change. `live` follows a slider drag on screen; `endContrastChange()` then makes
-    /// the drag one undo step.
-    func changeContrast(live: Bool = false, _ change: (inout DisplaySettings) -> Void) {
+    /// the drag one undo step. `change` sees `contrastDisplay`. On a colour gel a change of the levels (`levels`; not gamma or
+    /// invert, which every channel shares) goes to the chosen channel's own range, made on its first change; with All chosen it
+    /// sets the shared range and takes every channel's own away, so all three show what the controls say.
+    func changeContrast(live: Bool = false, levels: Bool = true, _ change: (inout DisplaySettings) -> Void) {
         let k = activeStrip
+        let channel = activeIsColor && levels ? contrastChannel : nil
+        func adjust(_ d: inout DisplaySettings) {
+            guard let channel else { change(&d); return }
+            guard let i = channel.index else {
+                change(&d)
+                // (a channel shown inverted because its scan has dark bands stays so: only the ranges are replaced)
+                var channels = DisplayChannels()
+                for i in 0..<3 where d.channels[i]?.invert == true { channels[i] = ChannelLevels(black: d.black, white: d.white, invert: true) }
+                d.channels = channels
+                return
+            }
+            let own = d.channels[i] ?? ChannelLevels(black: d.black, white: d.white)
+            var t = d
+            t.black = own.black; t.white = own.white
+            change(&t)
+            d.gamma = t.gamma; d.invert = t.invert
+            if d.channels[i] != nil || t.black != own.black || t.white != own.white {
+                d.channels[i] = ChannelLevels(black: t.black, white: t.white, invert: own.invert)
+            }
+        }
         func apply(_ p: inout GelProject) {
-            if let k { change(&p.strips[k - 1].display) } else { change(&p.display); p.viewEnhance = false }
+            if let k { adjust(&p.strips[k - 1].display) } else { adjust(&p.display); p.viewEnhance = false }
         }
         if live { self.live("Brightness & Contrast", apply) } else { edit("Brightness & Contrast", apply) }
     }
 
     func endContrastChange() { endGesture("Brightness & Contrast") }
 
-    /// The darkest 0.1% of the gel to black and the brightest 0.1% to white.
+    /// The darkest 0.1% of the gel (of the chosen channel) to black and the brightest 0.1% to white.
     func autoContrast() {
-        guard let s = gelStats else { return }
+        guard let s = contrastStats else { return }
         changeContrast { $0.black = s.auto.lowerBound; $0.white = s.auto.upperBound }
     }
 
-    /// As ImageJ's Reset: a 16-bit image's darkest to brightest value, the full scale for 8-bit.
+    /// As ImageJ's Reset: a 16-bit image's darkest to brightest value, the full scale for 8-bit. One channel's Reset leaves the
+    /// shared gamma alone.
     func resetContrast() {
-        guard let s = gelStats else { return }
+        guard let s = contrastStats else { return }
         let wide = (activeWorking?.source.bitsPerComponent ?? 8) > 8
+        let allChannels = contrastChannel == .all
         changeContrast { d in
             d.black = wide ? s.range.lowerBound : 0
             d.white = wide ? s.range.upperBound : 1
-            d.gamma = 1
+            if allChannels { d.gamma = 1 }
         }
     }
 
@@ -1586,7 +2292,7 @@ final class Workspace {
     func showBrightnessContrast() {
         inspectorVisible = true
         inspectorTab = .figure
-        revealContrast += 1
+        pendingReveal = .contrast
     }
 
     func requestContrastForExport() {
@@ -1648,12 +2354,12 @@ final class Workspace {
 
     /// Ends a typing run: one undo step and any warnings; `normalize` (leaving the field) shows the text as the
     /// labels now read.
-    func finishQuickLabels(normalize: Bool = true) {
+    func finishQuickLabels(normalize: Bool = true, beforeAnotherStep: Bool = false) {
         quickPause?.cancel()
         quickPause = nil
         if typingQuickLabels {
             typingQuickLabels = false
-            endGesture("Set Lane Labels")
+            document.closeGesture(undoManager: undoManager, beforeAnotherStep: beforeAnotherStep)   // "Set Lane Labels"
             var probe = project
             lastError = GelOps.applyQuickLabels(&probe, text: quickLabels, keepTitles: false).warnings.first
         }
@@ -1678,20 +2384,22 @@ final class Workspace {
     }
 
     func setText(_ role: FigureRole, _ value: String) {
-        edit("Edit Label") { p in
-            switch role {
-            case .title: p.title = value
-            case .rowName(let r): if r < p.rows.count { p.rows[r].name = value }
-            case .laneLabel(let r, let lane):
-                guard r < p.rows.count else { return }
-                if p.rows[r].labels.count < lane { p.rows[r].labels += Array(repeating: "", count: lane - p.rows[r].labels.count) }
-                p.rows[r].labels[lane - 1] = value
-            case .groupLabel(let r, let g): if r < p.rows.count, g < p.rows[r].groups.count { p.rows[r].groups[g].text = value }
-            case .ladderLabel(let b):
-                if let b2 = p.ladder?.bands.indices, b2.contains(b) { p.ladder!.bands[b].size = Double(value.replacingOccurrences(of: ",", with: ".")) }
-            case .ladderUnit: p.ladder?.unit = value
-            case .annotation(let i): if i < p.annotations.count { p.annotations[i].text = value }
-            }
+        edit("Edit Label") { p in Self.setText(&p, role, value) }
+    }
+
+    static func setText(_ p: inout GelProject, _ role: FigureRole, _ value: String) {
+        switch role {
+        case .title: p.title = value
+        case .rowName(let r): if r < p.rows.count { p.rows[r].name = value }
+        case .laneLabel(let r, let lane):
+            guard r < p.rows.count else { return }
+            if p.rows[r].labels.count < lane { p.rows[r].labels += Array(repeating: "", count: lane - p.rows[r].labels.count) }
+            p.rows[r].labels[lane - 1] = value
+        case .groupLabel(let r, let g): if r < p.rows.count, g < p.rows[r].groups.count { p.rows[r].groups[g].text = value }
+        case .ladderLabel(let b):
+            if let b2 = p.ladder?.bands.indices, b2.contains(b) { p.ladder!.bands[b].size = Double(value.replacingOccurrences(of: ",", with: ".")) }
+        case .ladderUnit: p.ladder?.unit = value
+        case .annotation(let i): if i < p.annotations.count { p.annotations[i].text = value }
         }
     }
 
@@ -1779,15 +2487,22 @@ final class Workspace {
 
     /// Label for a lane in the row nearest the gel, creating that row if the project has none.
     func setLaneLabel(lane: Int, _ value: String) {
-        edit("Edit Lane Label") { p in
-            if !p.rows.contains(where: { $0.type == .lanes }) {
-                // the per-lane row sits right above the gel, under any group rows
-                p.rows.insert(LabelRow(type: .lanes, labels: Array(repeating: "", count: p.laneCount)), at: 0)
-            }
-            guard let r = p.rows.firstIndex(where: { $0.type == .lanes }) else { return }
-            if p.rows[r].labels.count < lane { p.rows[r].labels += Array(repeating: "", count: lane - p.rows[r].labels.count) }
-            p.rows[r].labels[lane - 1] = value
+        edit("Edit Lane Label") { p in Self.setLaneLabel(&p, lane: lane, value) }
+    }
+
+    static func setLaneLabel(_ p: inout GelProject, lane: Int, _ value: String) {
+        if !p.rows.contains(where: { $0.type == .lanes }) {
+            // the per-lane row sits right above the gel, under any group rows
+            p.rows.insert(LabelRow(type: .lanes, labels: Array(repeating: "", count: p.laneCount)), at: 0)
         }
+        guard let r = p.rows.firstIndex(where: { $0.type == .lanes }) else { return }
+        if p.rows[r].labels.count < lane { p.rows[r].labels += Array(repeating: "", count: lane - p.rows[r].labels.count) }
+        p.rows[r].labels[lane - 1] = value
+    }
+
+    /// Moves lane `from`'s label to lane `to` (the Lane labels list: a drag, or Move Up and Move Down).
+    func moveLaneLabel(from: Int, to: Int) {
+        edit("Move Lane Label") { p in GelOps.moveLaneLabel(&p, from: from, to: to) }
     }
 
     func text(for role: FigureRole) -> String {
@@ -1817,16 +2532,22 @@ final class Workspace {
         edit("Label Angle") { p in GelOps.setLabelAngle(&p, degrees) }
     }
 
+    /// Labels drawn over each other in the figure (or the gel) on view, and what helps; nil when none are.
+    var laneLabelOverlap: LaneLabelOverlap? {
+        guard imageReady, let l = shownLayout else { return nil }
+        return project.laneLabelOverlap(in: l, imageWidth: imageWidth, imageHeight: imageHeight, stack: shownStack)
+    }
+
     func copyLaneLabels() {
         let text = laneLabelShorthand
         guard !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        clipboard.clearContents()
+        if clipboard.setString(text, forType: .string) { say(done: "Copied lane labels") }
     }
 
     /// Takes lane labels from the clipboard: shorthand text, or the label rows of copied labels.
     func pasteLaneLabels() {
-        let pb = NSPasteboard.general
+        let pb = clipboard
         if let data = pb.data(forType: Self.schemeType), let scheme = try? LabelScheme.decode(data) {
             edit("Paste Lane Labels") { p in
                 p.rows = scheme.rows
@@ -1847,51 +2568,118 @@ final class Workspace {
 
     func copyScheme() {
         guard let data = try? LabelScheme(from: project, positions: true).encoded() else { return }
-        let pb = NSPasteboard.general
+        let pb = clipboard
         pb.clearContents()
-        pb.setData(data, forType: Self.schemeType)
+        let copied = pb.setData(data, forType: Self.schemeType)
         pb.setString(String(decoding: data, as: UTF8.self), forType: .string)
+        if copied { say(done: "Copied labels") }
     }
 
-    var canPasteScheme: Bool { NSPasteboard.general.data(forType: Self.schemeType) != nil }
+    var canPasteScheme: Bool { clipboard.data(forType: Self.schemeType) != nil }
 
     /// Pastes labels, titles, names, ladder settings and type; with `positions`, also dividers, crop, ticks and the unit
     /// label's place. Only the gel with the lanes' marks travel (see `LabelScheme`).
     func pasteScheme(positions: Bool) {
-        guard let data = NSPasteboard.general.data(forType: Self.schemeType),
+        guard let data = clipboard.data(forType: Self.schemeType),
               var scheme = try? LabelScheme.decode(data) else {
             problem = Problem(title: "Nothing to paste", message: "Copy labels from a gel first.")
             return
         }
         if !positions { scheme.lanes = nil; scheme.crop = nil; scheme.ladder?.bands = []; scheme.ladder?.unitY = nil; scheme.ladder?.unitStrip = nil }
-        edit(positions ? "Paste Labels and Positions" : "Paste Labels") { p in
-            scheme.apply(to: &p, imageWidth: imageWidth, imageHeight: imageHeight)
-        }
-        if let name = project.ladder?.name, let pr = LadderLibrary.all().first(where: { $0.displayName == name }) { presetID = pr.id }
+        applyScheme(scheme, name: positions ? "Paste Labels and Positions" : "Paste Labels", done: positions ? "Pasted labels and positions" : "Pasted labels")
+    }
+
+    /// One undo step; names that came without their places are told of, since they sit at the other gel's rows. `done`: what to say
+    /// when there is nothing to tell.
+    func applyScheme(_ scheme: LabelScheme, name: String, done: String? = nil) {
+        var carried = 0
+        edit(name) { p in carried = scheme.apply(to: &p, imageWidth: imageWidth, imageHeight: imageHeight) }
+        if let note = LabelScheme.carriedNote(carried) { say(note) } else if let done { say(done: done) }
     }
 
     /// A new project for another image carrying this one's naming scheme (no image-specific positions).
     func packageForNewGel(imageURL: URL) throws -> GelPackage {
-        var pkg = try GelPackage.create(imageURL: imageURL)
+        var pkg = ExportDefault.applied(try GelPackage.create(imageURL: imageURL, invertRawScan: NewScanSettings.invertsNewScans(defaults)), defaults: defaults)
         let src = try SourceImage(data: pkg.imageData)
-        LabelScheme(from: project, positions: false).apply(to: &pkg.project, imageWidth: src.width, imageHeight: src.height)
+        var scheme = LabelScheme(from: project, positions: false)
+        // a title nobody typed is this gel's file name: the new gel keeps its own
+        if project.title == (project.image as NSString).deletingPathExtension { scheme.title = pkg.project.title }
+        let size = pkg.project.workingSize(width: src.width, height: src.height)   // (its orientation tag can have turned it)
+        scheme.apply(to: &pkg.project, imageWidth: size.width, imageHeight: size.height)
         return pkg
     }
 
     // MARK: export
 
     /// Resolution of a native PNG/TIFF (gel pixels 1:1), rounded.
-    var nativeDPI: Int { layout.map { Int(FigureRenderer.nativeDPI($0).rounded()) } ?? 0 }
+    var nativeDPI: Int { exportLayout.map { Int(FigureRenderer.nativeDPI($0).rounded()) } ?? 0 }
+
+    /// The layout exports have: the figure's, or the gel on view's alone (its view's).
+    var exportLayout: FigureLayout? { showsGel ? shownLayout : layout }
+
+    /// How many ladder sizes in what Export and Copy give now are still guesses.
+    var guessedExportSizes: Int { imageReady ? exportLayout.map { project.guessedLadderSizes(in: $0) } ?? 0 : 0 }
+
+    /// The Export tab's line about them (an export has no question marks: those are only on screen).
+    nonisolated static func guessedSizesNote(_ n: Int) -> String? {
+        n == 0 ? nil : n == 1 ? "1 ladder size is still a guess. Exports don't mark it."
+            : "\(n) ladder sizes are still guesses. Exports don't mark them."
+    }
+
+    // MARK: the figure's size on paper
+
+    /// The slider's limits for the gel's width, inches.
+    nonisolated static let gelWidths = 1.0...8.0
+
+    /// The width last asked for (85 or 180 mm) when it couldn't be had, and the page that came closest: said for as long as it is that.
+    private(set) var figureWidthAsked: (mm: Double, size: CGSize)?
+
+    /// "Figure: 128 × 96 mm", the page as it exports (the gel on view's, "Gel 2: …", when one is).
+    var figureSizeText: String? {
+        guard imageReady, let size = exportLayout?.size else { return nil }
+        return String(format: "%@: %.0f × %.0f mm", exportSubject ?? "Figure", size.width / 72 * 25.4, size.height / 72 * 25.4)
+    }
+
+    /// Said with it when the width asked for can't be had: "143.1 mm wide is the closest to 85 mm with these labels."
+    var figureWidthNote: String? {
+        guard imageReady, let asked = figureWidthAsked, exportLayout?.size == asked.size else { return nil }
+        return String(format: "%.1f mm wide is the closest to %.0f mm with these labels.", asked.size.width / 72 * 25.4, asked.mm)
+    }
+
+    /// Sets the gel's width so the whole page comes out `mm` wide, text sizes as they are (GelKit's `gelWidth(forPageWidth:)`), in
+    /// one undo step. As close as the slider's limits allow; `figureWidthNote` says so when that isn't it.
+    func setFigureWidth(mm: Double) {
+        guard imageReady, let now = exportLayout else { return }
+        let target = mm / 25.4 * 72, p = project
+        figureWidthAsked = nil
+        if abs(now.size.width - target) > 0.05 {
+            let width = FigureLayoutEngine.gelWidth(forPageWidth: target, in: Self.gelWidths) { w in
+                var q = p
+                q.style.gelWidthIn = w
+                return exportLayout(of: q).size.width
+            }
+            edit("Figure Width") { $0.style.gelWidthIn = width }
+        }
+        if let size = exportLayout?.size, abs(size.width - target) / 72 * 25.4 > 0.2 { figureWidthAsked = (mm, size) }
+    }
+
+    /// `exportLayout` for `q`, this figure's project with another gel width.
+    private func exportLayout(of q: GelProject) -> FigureLayout {
+        let sizes = stripSizeList
+        let alone = showsGel ? StackGeometry.alone(activeStrip, project: q, mainWidth: imageWidth, mainHeight: imageHeight, stripSizes: sizes) : nil
+        return FigureLayoutEngine.layout(q, imageWidth: imageWidth, imageHeight: imageHeight,
+                                         stack: alone ?? StackGeometry(project: q, mainWidth: imageWidth, mainHeight: imageHeight, stripSizes: sizes))
+    }
 
     /// Waiting for the user to agree that PNG/TIFF at this resolution resample the gel (a gel that keeps its original pixels).
     var pendingExportDPI: Double?
 
     /// The PNG/TIFF resolution when it resamples the gel; nil when exports are native.
-    var resampledExportDPI: Double? { layout.flatMap { FigureRenderer.resampleDPI(project.style.exportDPI, $0) } }
+    var resampledExportDPI: Double? { exportLayout.flatMap { FigureRenderer.resampleDPI(project.style.exportDPI, $0) } }
 
     /// PNG/TIFF resolution: nil = native. Other values resample the gel, so a gel that keeps its original pixels asks first.
     func requestExportDPI(_ dpi: Double?) {
-        guard let dpi, let l = layout, FigureRenderer.resampleDPI(dpi, l) != nil else { return setExportDPI(nil) }   // native
+        guard let dpi, let l = exportLayout, FigureRenderer.resampleDPI(dpi, l) != nil else { return setExportDPI(nil) }   // native
         if anyKeepsOriginal, resampledExportDPI != dpi { pendingExportDPI = dpi } else { setExportDPI(dpi) }
     }
 
@@ -1913,7 +2701,38 @@ final class Workspace {
         return StackedFigure(project: project, main: working, strips: stripWorkingList)
     }
 
+    // What Export and Copy act on: the whole figure, or (a gel view) the gel on view alone, as its view shows it.
+
+    /// The gel on view when one is (nil = the gel with the lanes): Export and Copy give that gel alone. `.none` with the figure on view.
+    var exportedGel: Int?? { showsGel ? .some(activeStrip) : .none }
+
+    /// The figure as it exports now: the whole figure, or the gel on view alone (nil when that gel can't be read).
+    var exportedFigure: StackedFigure? {
+        guard let f = figure else { return nil }
+        guard case .some(let g) = exportedGel else { return f }
+        return f.alone(g)
+    }
+
+    /// What Export and Copy name: "Gel 2" for a gel on view, nil for the whole figure.
+    var exportSubject: String? { exportedGel.map { gelName($0) } }
+
+    /// The Export menu's item for `format` ("PDF"): "PDF…" for the whole figure, "Export Gel 2 as PDF…" for a gel on view.
+    func exportTitle(_ format: String) -> String { exportSubject.map { "Export \($0) as \(format)…" } ?? "\(format)…" }
+
+    /// Copy Figure's title: "Copy Figure", or "Copy Gel 2" for a gel on view.
+    var copyTitle: String { exportSubject.map { "Copy \($0)" } ?? "Copy Figure" }
+
+    /// The suggested file name without its extension: the title (else the image's name), and " - Gel 2" for a gel on view.
+    var exportBaseName: String {
+        let p = project
+        let base = ((p.title?.isEmpty == false ? p.title! : p.image) as NSString).deletingPathExtension
+        return base + (exportSubject.map { " - " + $0 } ?? "")
+    }
+
     var exportInfo: ExportInfo {
+        if case .some(let g) = exportedGel, let w = working {   // (made without waiting for an angle being made: the panel asks often)
+            if let info = StackedFigure(project: project, main: w, strips: stripWorkingList).alone(g)?.info() { return info }
+        }
         let list = stripWorkingList
         return ExportInfo.for(project, sourceSHA256: source?.sha256, scale: source?.scale,
                               strips: list.map { (sha256: $0?.source.sha256, scale: $0?.source.scale) },
@@ -1938,8 +2757,9 @@ final class Workspace {
     /// Why the figure can't be exported at all, found before anything is made: a gel's image that can't be read, or Strict with gels
     /// that can't be stacked untouched.
     private var exportBlocker: String? {
-        if let why = unreadableGel { return why }
-        guard let fig = figure else { return "Nothing to export yet." }
+        if exportedGel != nil, let why = activeProblem { return why }   // a gel on its own: only that gel has to be there
+        if exportedGel == nil, let why = unreadableGel { return why }
+        guard let fig = exportedFigure else { return figure == nil ? "Nothing to export yet." : unreadableGel ?? "Nothing to export yet." }
         if let why = fig.unreadableGel { return why }
         if let problem = fig.strictProblem {
             return "The gels that keep their original pixels must be stored the same way, but \(problem). Turn off Keep original pixels for a gel to export."
@@ -1948,9 +2768,9 @@ final class Workspace {
     }
 
     /// The figure as `type`, or why it can't be made (`exportBlocker`, or a picture or file too large to make).
-    private func figureData(_ type: UTType) -> (data: Data?, why: String?) {
+    func figureData(_ type: UTType) -> (data: Data?, why: String?) {
         if let why = exportBlocker { return (nil, why) }
-        guard let data = figure?.export(type) else { return (nil, StackedFigure.tooLargeMessage) }
+        guard let data = exportedFigure?.export(type) else { return (nil, StackedFigure.tooLargeMessage) }
         return (data, nil)
     }
 
@@ -1964,7 +2784,7 @@ final class Workspace {
     var pendingChangedExport: PendingExport?
 
     /// "Warning: Gel N's image (FILE) has changed since it was added; its SHA-256 no longer matches." for each such gel.
-    var changedImageWarnings: [String] { figure?.changedImageWarnings ?? [] }
+    var changedImageWarnings: [String] { exportedFigure?.changedImageWarnings ?? [] }
 
     /// Sets the question up (true) when a gel's image changed. A problem that stops the export comes first: it is told instead.
     private func askAboutChangedImages(_ action: PendingExport.Action) -> Bool {
@@ -1993,13 +2813,13 @@ final class Workspace {
         return made.data
     }
 
-    func copyFigure(confirmed: Bool = false) {
+    /// Export › Copy Figure (⇧⌘C): the picture for other apps, and the figure itself for GelScribe (see `writeFigure`). Asks first
+    /// when a gel's image changed since it was added; says why when the picture can't be made.
+    func copyFigure(confirmed: Bool = false, pasteboard: NSPasteboard = .general) {
         if !confirmed, askAboutChangedImages(.copy) { return }
-        guard let pdf = exportData(.pdf, doing: "copy the figure") else { return }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setData(pdf, forType: .pdf)
-        if let png = figureData(.png).data { pb.setData(png, forType: .png) }
+        guard let pdf = exportData(.pdf, doing: exportSubject.map { "copy \($0)" } ?? "copy the figure") else { return }
+        writeFigure(pdf: pdf, png: figureData(.png).data, to: pasteboard)
+        say(done: "Copied \(exportSubject ?? "figure")")
     }
 
     func export(_ type: UTType, suggestedName: String, confirmed: Bool = false) {
@@ -2010,9 +2830,16 @@ final class Workspace {
         panel.nameFieldStringValue = suggestedName
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        save(data, to: url)
+    }
+
+    /// Writes an exported file where the user chose, and says so; an alert says why when it can't be written.
+    func save(_ data: Data, to url: URL) {
         do { try data.write(to: url, options: .atomic) } catch {
             problem = Problem(title: "Can't save the file", message: error.localizedDescription)
+            return
         }
+        say(done: "Saved \(url.lastPathComponent)", files: [url])
     }
 }
 

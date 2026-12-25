@@ -47,20 +47,42 @@ final class AppProjectHost: ProjectHost {
 
     func create(imagePath: String, savePath: String?) async throws -> ProjectInfo {
         let (img, dest) = try PathRules.newProject(imagePath: imagePath, savePath: savePath)
-        try GelPackage.create(imageURL: img).write(to: dest)
+        try ExportDefault.applied(GelPackage.create(imageURL: img, invertRawScan: NewScanSettings.invertsNewScans())).write(to: dest)
         return try await open(path: dest.path)
     }
 
-    func access<T: Sendable>(_ id: String, action: String?,
+    func figureNames(_ id: String) async throws -> [String] {
+        guard let ws = AppRegistry.shared.find(id) else {
+            if FileManager.default.fileExists(atPath: (id as NSString).expandingTildeInPath) {
+                return try await figureNames(try await open(path: id).id)
+            }
+            throw GelServiceError("no open project \(id); call list_projects or open_project")
+        }
+        return ws.document.figures.names
+    }
+
+    /// Of every figure's original images, from their bytes: a gel that can't be read has its file protected all the same.
+    func originalHashes(_ id: String) async throws -> Set<String> {
+        guard let ws = AppRegistry.shared.find(id) else {
+            _ = try await figureNames(id)   // opens a project that isn't open yet, or says why it can't
+            guard let opened = AppRegistry.shared.find(id) else { throw GelServiceError("no open project \(id); call list_projects or open_project") }
+            return opened.document.figures.originalHashes
+        }
+        return ws.document.figures.originalHashes
+    }
+
+    func access<T: Sendable>(_ id: String, figure n: Int, action: String?,
                              _ body: @Sendable (inout GelProject, WorkingImage) throws -> T) async throws -> T {
         guard let ws = AppRegistry.shared.find(id) else {
             // a path to a project that isn't open yet
             if FileManager.default.fileExists(atPath: (id as NSString).expandingTildeInPath) {
                 let opened = try await open(path: id)
-                return try await access(opened.id, action: action, body)
+                return try await access(opened.id, figure: n, action: action, body)
             }
             throw GelServiceError("no open project \(id); call list_projects or open_project")
         }
+        guard n >= 1, n <= ws.figureCount else { throw GelServiceError(ws.document.figures.noFigureMessage(n)) }
+        if n != ws.currentFigure { return try otherFigure(ws, n, action: action, body) }
         ws.refreshCaches(settle: true)
         guard var work = ws.working else { throw GelServiceError("that window has no image yet") }
         // a cut membrane's other pieces, for exports and previews, each by its own number: a gel that can't be read is
@@ -78,6 +100,36 @@ final class AppProjectHost: ProjectHost {
             if p != ws.project {
                 ws.edit("LLM: \(action)") { $0 = p }
                 ws.noteLLM(action)
+            }
+        }
+        return result
+    }
+
+    /// A figure the window isn't showing: its images decoded from the document, and an edit made as one undo step on that figure
+    /// (the window stays where it is; undoing the step goes to the figure).
+    private func otherFigure<T: Sendable>(_ ws: Workspace, _ n: Int, action: String?,
+                                          _ body: @Sendable (inout GelProject, WorkingImage) throws -> T) throws -> T {
+        if action != nil { ws.finishOpenEdits(beforeAnotherStep: true, leavingField: false) }   // what is being typed is a step of its own
+        let pkg = ws.document.figurePackage(n)
+        var work = WorkingImage(source: try pkg.decodeMain(), project: pkg.project)
+        work.strips = try StackedFigure.stripImages(pkg)
+        let before = pkg.project
+        var p = before
+        let result = try body(&p, work)
+        if let action {
+            if p.hasLinks {   // linked gels follow, as in the chosen figure; a change they can't follow is refused
+                var sized = pkg
+                sized.project = p
+                do { p = try p.followingLinks(from: before, acting: nil, fileSize: sized.fileSize(ofGel:)) } catch {
+                    throw GelServiceError(error.localizedDescription)
+                }
+            }
+            p.settle(with: work)
+            if p != before {
+                let edited = p
+                ws.document.edit(figure: n, "LLM: \(action)", undoManager: ws.undoManager) { $0 = edited }
+                ws.refreshCaches()
+                ws.noteLLM("\(action) (\(ws.figureName(n)))")
             }
         }
         return result
@@ -277,7 +329,7 @@ struct SettingsView: View {
             } header: {
                 Text("LLM access")
             } footer: {
-                Text("An LLM can place lane dividers, labels, ladder ticks and band names in the windows you have open, and export figures. It cannot modify original images, turn off strict mode or change pixel adjustments. Every change is one undo step named “LLM: …”.")
+                Text("An LLM can place lane dividers, labels, ladder ticks and band names in the windows you have open, and export figures. It cannot modify original images, turn off Keep original pixels or change pixel adjustments. Every change is one undo step named “LLM: …”.")
                     .foregroundStyle(.secondary)
             }
 

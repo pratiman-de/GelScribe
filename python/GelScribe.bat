@@ -5,7 +5,7 @@ rem everything GelScribe needs, or else a small private one made in the .venv fo
 rem With a command first it's the command-line tool, in this console: GelScribe render blot.gelscribe, GelScribe help.
 setlocal
 set "MODE=app"
-for %%C in (new edit render detect presets verify help -h --help --version) do if /i "%~1"=="%%C" set "MODE=cli"
+for %%C in (new edit render detect presets verify figures help -h --help --version) do if /i "%~1"=="%%C" set "MODE=cli"
 set "HERE=%~dp0"
 rem pushd, not cd: it also works from a network folder (\\server\share\...), which cd can't enter
 pushd "%HERE%" || goto nofolder

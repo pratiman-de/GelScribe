@@ -1,5 +1,25 @@
 import Foundation
 
+extension GelOps {
+    /// What is in lane `n` (numbered across the figure, as the labels are), read off its labels from the top row down: the lane's own
+    /// label in each row of lane labels, and in each row of groups the label over it, as "10 µM, L". A row's title follows its text;
+    /// blank labels are left out, and a label of several lines is put on one. Empty for a lane without labels.
+    public static func sampleName(_ p: GelProject, lane n: Int) -> String {
+        guard n >= 1, n <= p.laneCount else { return "" }
+        func plain(_ s: String) -> String { s.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+        return p.rows.reversed().compactMap { row -> String? in   // rows are listed from the gel upward
+            let text = switch row.type {
+            case .lanes: n <= row.labels.count ? plain(row.labels[n - 1]) : ""
+            // (a group that names a lane there isn't any more isn't in the figure)
+            case .groups: row.groups.filter { $0.first <= n && n <= $0.last && $0.last <= p.laneCount }.map { plain($0.text) }.first { !$0.isEmpty } ?? ""
+            }
+            guard !text.isEmpty else { return nil }
+            let title = plain(row.name ?? "")
+            return title.isEmpty ? text : text + " " + title
+        }.joined(separator: ", ")
+    }
+}
+
 /// Quick label entry in the notation used at the bench: one entry per lane, separated by `|`, and `{ }` to put lanes
 /// under a label: `µM: Ladder|0{L|P}|50{L|P}|200{}`. Layers nest to any depth:
 /// `WT{0{L|P}|50{L|P}}|KO{0{L|P}|50{L|P}}`.

@@ -11,10 +11,11 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QFileDialog
 
 from .. import __version__
-from ..core.package import GelPackage, PROJECT_FILE, is_image_path, is_project_path
-from . import dialogs, keys, settings, theme
+from ..core.figures import FigureSet
+from ..core.package import INDEX_FILE, PROJECT_FILE, GelPackage, is_image_path, is_project_path
+from . import dialogs, keys, new_scans, settings, theme
 from .updates import UpdateController
-from .window import IMAGE_FILTER, MainWindow, app_icon
+from .window import OPEN_FILTER, MainWindow, app_icon
 from .workspace import Workspace
 
 
@@ -28,7 +29,10 @@ class Controller:
         keys.guard_altgr(app)
 
     # windows
-    def new_window(self, package: Optional[GelPackage] = None, folder: Optional[Path] = None) -> MainWindow:
+    def new_window(self, package: "GelPackage | FigureSet | None" = None, folder: Optional[Path] = None,
+                   opened_from: Optional[Path] = None) -> MainWindow:
+        """opened_from: the image file a new project was made from: what there is to know about it is said, and its other channel is
+        looked for (a LI-COR scan)."""
         ws = Workspace(package, folder)
         w = MainWindow(self, ws)
         self.windows.append(w)
@@ -38,6 +42,9 @@ class Controller:
         w.show()
         w.raise_()
         w.activateWindow()
+        if opened_from is not None:
+            ws.say_what_opened()
+            ws.look_for_second_channel(opened_from)   # in the background, once the window is up
         return w
 
     def front_window(self) -> Optional[MainWindow]:
@@ -47,6 +54,9 @@ class Controller:
     def check_for_updates(self):
         """Help > Check for Updates...: now, even when the automatic check is off."""
         self.updates.check(manual=True)
+
+    def nothing_unsaved(self) -> bool:
+        return not any(w.ws.dirty for w in self.windows)
 
     def closed(self, w: MainWindow):
         if w in self.windows:
@@ -88,11 +98,11 @@ class Controller:
                         w.raise_()
                         w.activateWindow()
                         return
-                pkg = GelPackage.read(folder)
+                figures = FigureSet.read(folder)
                 empty = self._empty_window()
                 if empty is not None:
                     empty.close()
-                self.new_window(pkg, folder)
+                self.new_window(figures, folder)
                 self.remember(folder)
             elif is_image_path(path) or path.is_file():
                 # an image starts a new untitled project; the image itself is never the document
@@ -101,7 +111,7 @@ class Controller:
                     empty.ws.adopt_image(path)
                     empty.raise_()
                 else:
-                    self.new_window(GelPackage.create_from(path))
+                    self.new_window(new_scans.new_package(path, self.settings), opened_from=path)
             self.set_last_dir(path.parent)
         except Exception as e:
             dialogs.warn(None, f"{path.name} could not be opened.\n\n{e}")
@@ -109,8 +119,8 @@ class Controller:
     def open_dialog(self):
         path, _ = QFileDialog.getOpenFileName(
             None, "Open", self.last_dir(),
-            f"GelScribe projects and images ({PROJECT_FILE} *.png *.tif *.tiff *.jpg *.jpeg);;"
-            f"GelScribe projects ({PROJECT_FILE});;{IMAGE_FILTER}")
+            f"GelScribe projects and images ({PROJECT_FILE} {INDEX_FILE} *.png *.tif *.tiff *.jpg *.jpeg *.zip);;"
+            f"GelScribe projects ({PROJECT_FILE} {INDEX_FILE});;{OPEN_FILTER}")
         if path:
             self.open_path(Path(path))
 
@@ -191,5 +201,6 @@ def run(argv: Optional[list[str]] = None) -> int:
             ctl.open_path(f)
     if not ctl.windows:
         ctl.new_window()
-    ctl.updates.check()   # in the background, at most once a day, only when it is on
+    ctl.updates.start(ctl.nothing_unsaved, ctl.quit)   # checks in the background, at most once a day, only when that is on
+    app.aboutToQuit.connect(ctl.updates.stop)
     return app.exec()

@@ -19,7 +19,7 @@ import numpy as np
 from scipy import ndimage
 
 from . import detect
-from .image import ImageError, SourceImage, WorkingImage, render_gray
+from .image import UNREADABLE, ImageError, SourceImage, WorkingImage, render_gray
 from .layout import FigureLayout, layout
 from .model import SIDE_SCALES, GelProject, PixelRect, format_size, separator_gray, separator_rgb, sround
 
@@ -153,6 +153,11 @@ class StackGeometry:
             return Piece(g, (a - shift) / scale, (b - shift) / scale, a, scale, shift, w, h, 0.0, (r - l) / scale, l, r, True)
 
         lst = [q for q in (gel(g) for g in p.stack_order) if q is not None]
+        # a gel that keeps its original pixels must start on a whole figure pixel, or they would be moved to fit: every gel to the left
+        # of the last such one is a whole number of pixels wide. Other gels keep their exact width.
+        kept = [i for i, q in enumerate(lst) if p.is_strict(q.strip)]
+        for q in lst[:kept[-1]] if kept else []:
+            q.right = max(1.0, float(sround(q.right)))
         widths = sum(q.right - q.left for q in lst)
         gaps = float(max(len(lst) - 1, 0))
         sep = 1
@@ -209,9 +214,32 @@ class StackGeometry:
     def name_y(self, strip: Optional[int], y: float) -> Optional[float]:
         """Figure row of a band name at y in its own gel. With one gel a name stays where it was put, even outside the
         crop; with several, only inside its own gel (elsewhere it would point at another gel's bands)."""
-        if self.has_strips:
+        if self.has_strips or (self.pieces and self.pieces[0].strip is not None):   # (a stacked gel on its own, see alone)
             return self.figure_y(strip, y)
         return y if strip is None else None
+
+    @staticmethod
+    def alone(g: Optional[int], p: GelProject, main_w: int, main_h: int,
+              strip_sizes: list[Optional[tuple[int, int]]]) -> Optional["StackGeometry"]:
+        """Gel g on its own (None = the gel with the lanes): what its own view and a one-gel export show. The gel with the lanes is a
+        figure of its own in its own pixels, as if it were the only gel. Any other gel is its piece of the whole figure, where it
+        sits there (the same figure pixels, so every mark, snap and drag is worked out as in the figure), the figure cut to it in
+        whole pixels. None when that gel isn't in the figure (its image can't be read)."""
+        if g is None:
+            q = p.copy()
+            q.arrangement = "top_to_bottom"   # on its own it is drawn in its own pixels, whatever the arrangement
+            return StackGeometry(q, main_w, main_h, [])
+        s = StackGeometry(p, main_w, main_h, strip_sizes)
+        piece = s.piece(g)
+        if piece is None:
+            return None
+
+        def clean(v: float) -> float:
+            return sround(v * 1e6) / 1e6   # a row that is exactly a whole number stays there
+        s.pieces = [piece]
+        x0, y0 = float(math.floor(clean(piece.left))), float(math.floor(clean(piece.top)))
+        s.crop = PixelRect(x0, y0, max(float(math.ceil(clean(piece.right))), x0 + 1), max(float(math.ceil(clean(piece.bottom))), y0 + 1))
+        return s
 
 
 # ---------------------------------------------------------------------------------------------------- pixels
@@ -473,22 +501,29 @@ def figure_image(main: WorkingImage, strips: list[WorkingImage], p: GelProject, 
     by copying). The separator rows are black or white
     (GelProject.separator): the darkest or brightest value of that storage."""
     from . import render
-    if not stack.has_strips:
+    if not stack.has_strips and (not stack.pieces or stack.pieces[0].strip is None):   # (a stacked gel on its own goes on)
         return main.figure_image(p)
     render.check_raster_size(int(sround(stack.crop.width)), int(sround(stack.crop.height)))   # never a blank gel
-    gels = [main] + list(strips)
-    keeps = keeps_original(p)[:len(gels)]
+    # only the gels in this picture count (all of them, or one on its own)
+    here = {q.strip or 0 for q in stack.pieces}
+    gels = [w if i in here else None for i, w in enumerate([main] + list(strips))]
+    keeps = [k and i in here for i, k in enumerate(keeps_original(p)[:len(gels)])]
+    sources = [w.source if w is not None else None for w in gels]
     if any(keeps):
-        if strict_problem_for(main.source, [w.source for w in strips], str, keeps):
+        if strict_problem_for(main.source, sources[1:], str, keeps):
             return None
         ref = gels[keeps.index(True)].source.pixels
         # a colour gel that doesn't keep its pixels makes the figure RGB too; gray ones go in as red = green = blue
-        dtype, rgb = ref.dtype, ref.ndim == 3 or _any_color(p, [w.source for w in gels], keeps)
-    else:
+        dtype, rgb = ref.dtype, ref.ndim == 3 or _any_color(p, sources, keeps)
+    elif stack.has_strips:
         # none keeps its pixels: 8-bit gray, or RGB for a colour gel or a coloured line
-        dtype, rgb = np.uint8, not output_is_gray(p, [w.source for w in gels])
+        dtype, rgb = np.uint8, not output_is_gray(p, sources)
+    else:   # a gel on its own has no line between gels, so the line's colour doesn't make it RGB
+        dtype, rgb = np.uint8, any(s is not None and s.channels == 3 for s in sources)
 
-    def pixels(i: int) -> np.ndarray:
+    def pixels(i: int) -> Optional[np.ndarray]:
+        if gels[i] is None:
+            return None
         if keeps[i]:
             return gels[i].source.pixels
         shown = p.effective_display if i == 0 else p.strip_project(i).effective_display
@@ -735,9 +770,21 @@ def vertical_fit(p: GelProject, k: int, main_rows: tuple[float, float], gel_rows
 # ---------------------------------------------------------------------------------------------------- the whole figure
 
 
-def unreadable_message(p: GelProject, k: int) -> str:
-    """"Gel 2's image (b.png) can't be read.": gel k (its number in strips) counted from the top of the figure."""
-    return f"Gel {p.position_of(k) + 1}'s image ({p.strips[k - 1].image}) can't be read."
+def unreadable_message(p: GelProject, k: Optional[int]) -> str:
+    """"Gel 2's image (b.png) can't be read.": gel k (its number in strips; None = the gel with the lanes) counted from the top of the
+    figure."""
+    return f"Gel {p.position_of(k) + 1}'s image ({p.image if k is None else p.strips[k - 1].image}) can't be read."
+
+
+def main_image(pkg) -> SourceImage:
+    """The image of the gel with the lanes. Raises ImageError, naming the gel and its file unless there is more to say of the file than
+    that it can't be read."""
+    try:
+        return SourceImage(pkg.image_data)
+    except ImageError as e:
+        if str(e) == UNREADABLE:
+            raise ImageError(unreadable_message(pkg.project, None)) from None
+        raise
 
 
 def strip_images(pkg, tolerant: bool = False) -> list[Optional[WorkingImage]]:
@@ -770,16 +817,40 @@ class StackedFigure:
         self.stack = StackGeometry(p, main.width, main.height,
                                    [(w.width, w.height) if w is not None else None for w in self.strips])
         self.layout: FigureLayout = layout(p, main.width, main.height, self.stack)
+        #: one gel on its own (see alone), and which (None = the gel with the lanes)
+        self.is_alone = False
+        self.alone_gel: Optional[int] = None
+
+    def alone(self, g: Optional[int]) -> Optional["StackedFigure"]:
+        """Gel g of this figure on its own (None = the gel with the lanes): the figure's labels around that gel's piece, as its own
+        view shows it. None when that gel isn't in the figure (its image can't be read)."""
+        if g is not None and not (1 <= g <= len(self.strips) and self.strips[g - 1] is not None):
+            return None
+        s = StackGeometry.alone(g, self.project, self.main.width, self.main.height,
+                                [(w.width, w.height) if w is not None else None for w in self.strips])
+        if s is None:
+            return None
+        f = StackedFigure.__new__(StackedFigure)
+        f.project, f.main, f.strips, f.stack = self.project, self.main, self.strips, s
+        f.layout = layout(self.project, self.main.width, self.main.height, s)
+        f.is_alone, f.alone_gel = True, g
+        return f
 
     @property
     def unreadable(self) -> Optional[str]:
-        """"Gel 2's image (b.png) can't be read." for the topmost gel whose image couldn't be read, or None."""
+        """"Gel 2's image (b.png) can't be read." for the topmost gel whose image couldn't be read, or None. For one gel on its own
+        only that gel counts."""
+        if self.is_alone:
+            k = self.alone_gel
+            return unreadable_message(self.project, k) if k is not None and self.strips[k - 1] is None else None
         bad = [k + 1 for k, w in enumerate(self.strips) if w is None]
         return unreadable_message(self.project, min(bad, key=self.project.position_of)) if bad else None
 
     @property
     def strict_problem(self) -> Optional[str]:
         """Why the gels that keep their original pixels can't be exported untouched, or None."""
+        if self.is_alone:   # one gel is always stored one way
+            return None
         p = self.project
         return strict_problem_for(self.main.source, [w.source if w is not None else None for w in self.strips],
                                   lambda k: f"gel {p.position_of(k) + 1}", keeps_original(p))
@@ -793,13 +864,17 @@ class StackedFigure:
     def changed_warnings(self, names: bool = True) -> list[str]:
         """One line per gel whose image no longer matches the SHA-256 taken when it was added (render.changed_warnings)."""
         from . import render
-        return render.changed_warnings(self.project, [self.main.source.sha256] +
-                                       [w.source.sha256 if w is not None else None for w in self.strips], names)
+        shas = [self.main.source.sha256] + [w.source.sha256 if w is not None else None for w in self.strips]
+        if self.is_alone:
+            shas = [v if i == (self.alone_gel or 0) else None for i, v in enumerate(shas)]
+        return render.changed_warnings(self.project, shas, names)
 
     def info(self, resampled_dpi: Optional[float] = None):
         from . import render
         if self.unreadable:
             raise ImageError(self.unreadable)
+        if self.is_alone:
+            return self._alone_info(resampled_dpi)
         sources = [self.main.source] + [w.source for w in self.strips]
         storage = converted_storage(self.project, sources)
         return render.export_info(self.project, self.main.source.sha256, resampled_dpi,
@@ -807,7 +882,30 @@ class StackedFigure:
                                   [(w.source.sha256, w.source.scale, (w.width, w.height)) for w in self.strips],
                                   (self.main.width, self.main.height), storage,
                                   self.changed_warnings(self.project.export_file_names), unconverted_gels(self.project, sources),
-                                  copied_gels(self.project, sources))
+                                  copied_gels(self.project, sources), [i for i, s in enumerate(sources) if s.channels == 3])
+
+    def _alone_info(self, resampled_dpi: Optional[float]):
+        """The export note of a gel on its own: that gel alone, as its one-gel project describes it, then how it sits in the figure."""
+        from . import render
+        from .one_gel import one_gel
+        p, k = self.project, self.alone_gel
+        w = self.main if k is None else self.strips[k - 1]
+        q = one_gel(p, k, (w.width, w.height), (self.main.width, self.main.height))
+        info = render.export_info(q, w.source.sha256, resampled_dpi, render.native_dpi(self.layout) if resampled_dpi else None,
+                                  w.source.scale, (), (w.width, w.height), converted_storage(q, [w.source]),
+                                  self.changed_warnings(p.export_file_names), color=[0] if w.source.channels == 3 else [])
+        n = p.position_of(k) + 1
+        where = f" Gel {n} of a figure of {len(p.strips) + 1} gels, exported on its own."
+        if k is not None:
+            scale = p.effective_alignment(k)[1]
+            if scale != 1:
+                where += (f" Sized {scale:.4f}× in both directions (resampled), as in the figure." if p.is_side_by_side
+                          else f" Stretched (scaled {scale:.4f}×), as in the figure.")
+            line = p.overlay_sentence(k, p.export_file_names)
+            if line:
+                where += " " + line.replace(f"Gel {n} was made", "It was made")
+        info.description += where
+        return info
 
     def export(self, fmt: str, dpi: Optional[float] = None) -> bytes:
         """pdf, png, tiff or svg; PNG and TIFF at dpi when it differs from native (None: the project's own setting)."""

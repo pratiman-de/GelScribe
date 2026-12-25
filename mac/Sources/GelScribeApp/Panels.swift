@@ -24,23 +24,30 @@ struct PrimaryButtonStyle: ButtonStyle {
 
 // MARK: - Tool palette (floating, left)
 
+/// The tools, in a row along the top of the window (see `TopBar`): the eight tools, then text sizes, snapping, brightness &
+/// contrast and guides.
 struct ToolPalette: View {
     @Bindable var ws: Workspace
+    /// Watched: whether the Lane tool can be used depends on the arrangement, which lives in the document.
+    @ObservedObject var document: GelDocument
     @State private var showSizes = false
+    /// The buttons' side in the row along the top.
+    static let buttonSize: CGFloat = 32
 
     var body: some View {
-        VStack(spacing: 6) {
-            ForEach([Tool.select, .lanes, .ladder, .names, .crop, .straighten, .pan]) { t in
+        HStack(spacing: 4) {
+            ForEach([Tool.select, .lanes, .ladder, .names, .measure, .crop, .straighten, .pan]) { t in
                 let off = t == .lanes && ws.lanesToolOff   // the lane dividers are set on the gel that has them
-                ToolButton(symbol: t.symbol, selected: ws.tool == t, help: off ? ws.lanesToolNote : "\(t.title) (\(ShortcutStore.shared.toolKey(t)))") {
+                ToolButton(symbol: t.symbol, selected: ws.tool == t, size: Self.buttonSize,
+                           help: off ? ws.lanesToolNote : "\(t.title) (\(ShortcutStore.shared.toolKey(t)))") {
                     ws.tool = t
                 }
                 .disabled(off)
                 .opacity(off ? 0.4 : 1)
             }
-            Divider().frame(width: 28).padding(.vertical, 4)
-            ToolButton(symbol: "textformat.size", selected: showSizes, help: "Text sizes") { showSizes.toggle() }
-                .popover(isPresented: $showSizes, arrowEdge: .trailing) {
+            Rectangle().fill(Color.ink.opacity(0.14)).frame(width: 1, height: 20).padding(.horizontal, 4)
+            ToolButton(symbol: "textformat.size", selected: showSizes, size: Self.buttonSize, help: "Text sizes") { showSizes.toggle() }
+                .popover(isPresented: $showSizes, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Text size").font(.headline)
                         TextSizeControls(ws: ws, document: ws.document)
@@ -48,25 +55,25 @@ struct ToolPalette: View {
                     .padding(16)
                     .frame(width: 300)
                 }
-            ToolButton(symbol: "scope", selected: ws.snapping, help: "Snap to band centers (hold ⌥ to place freely)") {
+            ToolButton(symbol: "scope", selected: ws.snapping, size: Self.buttonSize, help: "Snap to band centers (hold ⌥ to place freely)") {
                 ws.snapping.toggle()
             }
-            ToolButton(symbol: "circle.lefthalf.filled", selected: false,
+            ToolButton(symbol: "circle.lefthalf.filled", selected: false, size: Self.buttonSize,
                        help: "Brightness & Contrast (\(ShortcutStore.shared.combo(.brightnessContrast)?.display ?? "no shortcut"))") {
                 ws.showBrightnessContrast()
             }
-            ToolButton(symbol: ws.showGuides ? "eye" : "eye.slash", selected: false, help: "Show or hide guides (⌘')") {
+            ToolButton(symbol: ws.showGuides ? "eye" : "eye.slash", selected: false, size: Self.buttonSize, help: "Show or hide guides" + ShortcutStore.shared.hint(.toggleGuides)) {
                 ws.showGuides.toggle()
             }
         }
-        .padding(8)
-        .panelGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 }
 
 struct ToolButton: View {
     let symbol: String
     let selected: Bool
+    /// Its side in points.
+    var size: CGFloat = 36
     let help: String
     let action: () -> Void
     @State private var hovering = false
@@ -75,10 +82,10 @@ struct ToolButton: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 15, weight: .medium))
-                .frame(width: 36, height: 36)
+                .frame(width: size, height: size)
                 .foregroundStyle(selected ? Color.white : Color.primary.opacity(hovering ? 1 : 0.8))
                 .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10 * size / 36, style: .continuous)
                         .fill(selected ? Color.accentColor : Color.ink.opacity(hovering ? 0.09 : 0))
                 )
                 .contentShape(Rectangle())
@@ -93,6 +100,7 @@ struct ToolButton: View {
 
 struct StatusPill: View {
     @Bindable var ws: Workspace
+    @ObservedObject var document: GelDocument
     let lanes: Int
 
     var body: some View {
@@ -129,11 +137,21 @@ struct StatusPill: View {
                 Label { Text(verbatim: note) } icon: { Image(systemName: "exclamationmark.triangle.fill") }
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Color.orange)
-                    .lineLimit(1)
+                    .lineLimit(4)
+            } else if let done = ws.doneNote {
+                Label { Text(verbatim: done.text) } icon: { Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.green) }
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1).truncationMode(.middle)   // a long file name
+                    .help(done.text)
+                if !done.files.isEmpty {
+                    Button("Show in Finder") { ws.showInFinder(done.files) }
+                        .controlSize(.small)
+                        .fixedSize()
+                }
             } else {
                 Label(ws.tool.title, systemImage: ws.tool.symbol)
                     .font(.system(size: 12, weight: .semibold))
-                Text(ws.tool == .crop && ws.activeStrip != nil ? "Drag edges or corners · Return keeps it · Esc puts it back" : ws.tool.hint)
+                Text(ws.tool.hint)
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -152,7 +170,7 @@ struct StatusPill: View {
             HStack(spacing: 2) {
                 Button { ws.zoomRequest = .zoomOut } label: { Image(systemName: "minus") }
                 Button { ws.zoomRequest = .fit } label: { Image(systemName: "arrow.up.left.and.down.right.magnifyingglass") }
-                    .help("Zoom to fit (⌘0)")
+                    .help("Zoom to fit" + ShortcutStore.shared.hint(.zoomFit))
                 Button { ws.zoomRequest = .zoomIn } label: { Image(systemName: "plus") }
             }
             .buttonStyle(.borderless)
@@ -169,7 +187,11 @@ struct StatusPill: View {
 struct DropZone: View {
     /// The images dropped or chosen, in order; more than one stacks into one figure.
     let onImages: ([URL]) -> Void
+    /// ⌘V with a GelScribe figure on the clipboard: the project starts from it.
+    var onPasteFigure: (() -> Void)?
     @State private var targeted = false
+    /// The zone takes the focus when it shows, so Edit › Paste reaches it (nothing else in an empty window can take it).
+    @FocusState private var focused: Bool
 
     var body: some View {
         VStack(spacing: 18) {
@@ -186,7 +208,7 @@ struct DropZone: View {
             }
             Button {
                 let panel = NSOpenPanel()
-                panel.allowedContentTypes = [.png, .tiff, .jpeg, .image]
+                panel.allowedContentTypes = [.png, .tiff, .jpeg, .image, .zip]   // a zip: a LI-COR scan's export
                 panel.allowsMultipleSelection = true
                 if panel.runModal() == .OK, !panel.urls.isEmpty { onImages(panel.urls) }
             } label: {
@@ -209,65 +231,117 @@ struct DropZone: View {
             onImages(urls)
             return true
         } isTargeted: { targeted = $0 }
+        .focusable()
+        .focused($focused)
+        .focusEffectDisabled()
+        .onPasteCommand(of: [.gelScribeFigure]) { _ in onPasteFigure?() }
+        .onAppear { focused = true }
     }
 }
 
 // MARK: - Inspector (floating, right)
 
 struct Inspector: View {
+    let ws: Workspace
+    let document: GelDocument
+    var body: some View {
+        InspectorPanel(ws: ws, document: document).panelGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+}
+
+/// What the inspector shows, without the glass behind it: the tabs in a row, and under them the chosen one's sections.
+struct InspectorPanel: View {
     @Bindable var ws: Workspace
     @ObservedObject var document: GelDocument
+    @State var names = HoverNames()
     @State private var scroll = ScrollPosition(edge: .top)
+    /// The card to scroll to, for a moment.
+    @State private var revealed: FigureCard?
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
                 ForEach(InspectorTab.allCases) { tab in
-                    Button { ws.chooseTab(tab) } label: {
-                        Image(systemName: tab.symbol)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(Color.ink)   // left to the glass, they turned white on the light look
-                            .frame(width: 44, height: 28)
-                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(ws.inspectorTab == tab ? Color.ink.opacity(0.14) : .clear))
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(tab.title)
+                    InspectorTabButton(tab: tab, chosen: ws.inspectorTab == tab) { ws.chooseTab(tab) }
                 }
             }
             .padding(8)
             Divider().opacity(0.5)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    switch ws.inspectorTab {
-                    case .labels: LabelsPanel(ws: ws, document: document)
-                    case .ladder: LadderPanel(ws: ws, document: document)
-                    case .names: NamesPanel(ws: ws, document: document)
-                    case .figure: FigurePanel(ws: ws, document: document)
-                    case .export: ExportPanel(ws: ws, document: document)
+            ScrollViewReader { sections in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        switch ws.inspectorTab {
+                        case .labels: LabelsPanel(ws: ws, document: document)
+                        case .ladder: LadderPanel(ws: ws, document: document)
+                        case .names: NamesPanel(ws: ws, document: document)
+                        case .measure: MeasurePanel(ws: ws, document: document)
+                        case .figure: FigurePanel(ws: ws, document: document)
+                        case .export: ExportPanel(ws: ws, document: document)
+                        }
                     }
+                    .frame(width: 280, alignment: .leading)
+                    .padding(.vertical, 16)
+                    .padding(.leading, 16)
+                    // 16 points stay free at the right, less where a mouse makes macOS show a scroll bar with a width of its own: that then
+                    // takes the free space, and the content doesn't jump sideways when a card opens and the bar appears
+                    .padding(.trailing, NSScroller.preferredScrollerStyle == .legacy ? -1 : 16)
                 }
-                .padding(16)
+                .scrollPosition($scroll)
+                .scrollIndicators(.automatic)
+                .clipped()
                 .frame(width: 312, alignment: .leading)
-            }
-            .scrollPosition($scroll)
-            .scrollIndicators(.automatic)
-            .clipped()
-            .onChange(of: ws.revealStrict) {   // the toolbar's Original pixels badge: the switch is at the top
-                DispatchQueue.main.async { withAnimation { scroll.scrollTo(edge: .top) } }
-            }
-            .onChange(of: ws.revealContrast) {
-                DispatchQueue.main.async { withAnimation { scroll.scrollTo(id: BrightnessContrastPanel.anchor, anchor: .top) } }
-            }
-            .onAppear {   // testing hook: --inspector-scroll Y shows the inspector scrolled down Y points
-                if let y = LaunchOptions.shared.value("--inspector-scroll").flatMap(Double.init) {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { scroll.scrollTo(y: y) }
+                // the section a tool, a menu or the toolbar asked for: when it is asked, and when the inspector appears because of it
+                .onChange(of: ws.pendingReveal, initial: true) { reveal() }
+                // in the update that opens the card: a jump asked for as the inspector appears, or later from there, is lost
+                .onChange(of: revealed) { _, card in
+                    guard let card else { return }
+                    sections.scrollTo(card, anchor: .top)
+                    revealed = nil
+                }
+                .onAppear {   // testing hook: --inspector-scroll Y shows the inspector scrolled down Y points
+                    if let y = LaunchOptions.shared.value("--inspector-scroll").flatMap(Double.init) {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { scroll.scrollTo(y: y) }
+                    }
                 }
             }
         }
         .frame(width: 312)
-        .panelGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .hoverNameLayer(names)
+    }
+
+    private func reveal() {
+        guard ws.pendingReveal != nil else { return }
+        DispatchQueue.main.async {   // once the tab is laid out
+            guard let section = ws.takeReveal() else { return }   // (its card opens)
+            revealed = section.card
+        }
+    }
+}
+
+/// One tab of the inspector: its icon, lit a little under the pointer as the tools are, its name in a bubble under the row.
+struct InspectorTabButton: View {
+    let tab: InspectorTab
+    let chosen: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            // the tabs share the row (a fixed width ran past the panel once there were seven); the chosen one is
+            // blue with a white icon, as the chosen tool is in the row along the top
+            Image(systemName: tab.symbol)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(chosen ? Color.white : Color.ink)   // left to the glass, they turned white on the light look
+                .frame(maxWidth: .infinity)
+                .frame(height: 28)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(chosen ? Color.accentColor : Color.ink.opacity(hovering ? 0.09 : 0)))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .hoverName(tab.title, gap: 11)   // just under the line below the row
+        .accessibilityAddTraits(chosen ? .isSelected : [])
     }
 }
 
@@ -296,9 +370,9 @@ struct TextSizeControls: View {
                 Text("All text").fontWeight(.semibold)
                 Spacer()
                 Button { ws.scaleAllText(by: -0.5) } label: { Image(systemName: "textformat.size.smaller") }
-                    .help("Everything smaller (⌘⇧−)")
+                    .help("Everything smaller" + ShortcutStore.shared.hint(.smallerText))
                 Button { ws.scaleAllText(by: 0.5) } label: { Image(systemName: "textformat.size.larger") }
-                    .help("Everything bigger (⌘⇧=)")
+                    .help("Everything bigger" + ShortcutStore.shared.hint(.biggerText))
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -362,16 +436,17 @@ struct LabelsPanel: View {
                         $0.syncLaneCenters(imageWidth: size.width, imageHeight: size.height, gel: gel)
                     }
                 }))
-                .help("The strips before the first and after the last divider are lanes too" + (p.isSideBySide ? " (for the gel on view)" : ""))
+                .help("The strips before the first and after the last divider are lanes too" + (p.isSideBySide ? " (for the chosen gel, \(ws.gelName(ws.laneGel)))" : ""))
             HStack {
                 Button("Lane tool") { ws.tool = .lanes }
-                    .help(p.isSideBySide ? ws.lanesToolNote : "")
+                    .help(p.isSideBySide ? "Each gel has its own lane dividers: click between lanes on any gel" : ws.lanesToolOff ? ws.lanesToolNote : "")
                 Spacer()
                 Button("Clear dividers", role: .destructive) { ws.clearDividers() }
                     .disabled(ws.laneSet.dividers.isEmpty)
-                    .help(p.isSideBySide ? "Clears the dividers of the gel on view (the gel with the lanes in the figure)" : "")
+                    .help(p.isSideBySide ? "Clears the dividers of the chosen gel, \(ws.gelName(ws.laneGel))" : "")
             }
             .controlSize(.small)
+            FindLanesRow(ws: ws)
         }
 
         PanelSection(title: "Quick labels") {
@@ -417,11 +492,21 @@ struct LabelsPanel: View {
             .controlSize(.small)
             .disabled(!ws.hasLaneLabels)
             .help(angleHelp)
+            if let overlap = ws.laneLabelOverlap {
+                HStack(spacing: 6) {
+                    Label("Lane labels overlap." + (overlap == .turn ? "" : " Shorten them or widen the gel."), systemImage: "exclamationmark.triangle")
+                        .font(.caption).foregroundStyle(.orange)
+                    if overlap == .turn {
+                        Spacer(minLength: 4)
+                        Button("Set 45°") { ws.setLabelAngle(45) }.controlSize(.small)
+                    }
+                }
+            }
             if let err = ws.lastError { Text(err).font(.caption).foregroundStyle(.orange).lineLimit(3) }
             let labelCount = QuickLabels.laneCount(in: ws.laneLabelShorthand)
             if p.laneCount == 0 {
                 Text(labelCount > 0
-                     ? "\(labelCount) lane labels ready. Place the lane dividers (L) and each label appears on its lane."
+                     ? "\(labelCount) lane labels ready. Place the lane dividers\(ShortcutStore.shared.hint(.toolLanes)) and each label appears on its lane."
                      : "You can type the labels before or after placing the lanes.")
                     .font(.caption).foregroundStyle(.secondary)
             } else if labelCount > 0 && labelCount != p.laneCount {
@@ -452,25 +537,19 @@ struct LabelsPanel: View {
         if p.laneCount > 0 {
             // always here once there are lanes; typing the first label creates the row
             PanelSection(title: "Lane labels") {
-                LazyVGrid(columns: [GridItem(.fixed(22)), GridItem(.flexible())], spacing: 6) {
+                VStack(spacing: 6) {
                     ForEach(1...p.laneCount, id: \.self) { lane in
-                        Text("\(lane)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        TextField("lane \(lane)", text: Binding(
-                            get: {
-                                guard let r = document.project.rows.firstIndex(where: { $0.type == .lanes }) else { return "" }
-                                let l = document.project.rows[r].labels
-                                return lane <= l.count ? l[lane - 1] : ""
-                            },
-                            set: { v in ws.setLaneLabel(lane: lane, v) }))
-                            .textFieldStyle(.roundedBorder)
+                        LaneLabelRow(ws: ws, document: document, lane: lane, laneCount: p.laneCount)
                     }
                 }
+                Text("Drag a label by its number to another lane, or right-click it to move it up or down.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
 
         PanelSection(title: "Title") {
             TextField("e.g. RPS6", text: Binding(get: { document.project.title ?? "" },
-                                                set: { v in ws.edit("Title") { $0.title = v.isEmpty ? nil : v } }))
+                                                set: { v in ws.typing("title") { ws.edit("Title") { $0.title = v.isEmpty ? nil : v } } }))
                 .textFieldStyle(.roundedBorder)
         }
 
@@ -482,11 +561,13 @@ struct LabelsPanel: View {
             Text("Labels, row titles, title, band names, ladder settings and text sizes. Lane dividers and ladder ticks belong to each image, and so do the names on gels other than the one with the lanes.")
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
-                Button("Copy Labels") { ws.copyScheme() }.help("⌥⌘C, then Paste Labels (⌥⌘V) in the other gel's window")
-                Button("Paste Labels") { ws.pasteScheme(positions: false) }.help("⌥⌘V · with positions: ⌥⇧⌘V")
+                Button("Copy Labels") { ws.copyScheme() }
+                    .help("Copy Labels" + ShortcutStore.shared.hint(.copyLabels) + ", then Paste Labels" + ShortcutStore.shared.hint(.pasteLabels) + " in the other gel's window")
+                Button("Paste Labels") { ws.pasteScheme(positions: false) }
+                    .help("Paste Labels" + ShortcutStore.shared.hint(.pasteLabels) + ". With the lane dividers, crop and ticks too: Paste Labels and Positions" + ShortcutStore.shared.hint(.pasteLabelsAndPositions) + ", in the Edit menu")
             }
             .controlSize(.small)
-            Text("New gel with these labels: File menu, ⇧⌘N.").font(.caption).foregroundStyle(.secondary)
+            Text("New gel with these labels: File menu\(ShortcutStore.shared.hint(.newGelWithLabels)).").font(.caption).foregroundStyle(.secondary)
         }
     }
 }
@@ -507,7 +588,7 @@ struct RowCard: View {
                     .help(row.type == .groups ? "Group row: text centered over a span of lanes" : "Lane labels row: one label per lane")
                 TextField(row.type == .groups ? "Row title, e.g. µM" : "Row title", text: Binding(
                     get: { document.project.rows.indices.contains(index) ? (document.project.rows[index].name ?? "") : "" },
-                    set: { v in ws.edit("Row Title") { if $0.rows.indices.contains(index) { $0.rows[index].name = v } } }))
+                    set: { v in ws.typing("row \(row.id)") { ws.edit("Row Title") { if $0.rows.indices.contains(index) { $0.rows[index].name = v } } } }))
                     .textFieldStyle(.roundedBorder)
                 Button { ws.deleteRow(index) } label: { Image(systemName: "xmark.circle.fill") }
                     .buttonStyle(.borderless).foregroundStyle(.secondary).help("Delete this row")
@@ -515,7 +596,7 @@ struct RowCard: View {
             if row.type == .groups {
                 ForEach(Array(row.groups.enumerated()), id: \.element.id) { g, grp in
                     HStack(spacing: 5) {
-                        TextField("text", text: Binding(get: { grp.text }, set: { ws.updateGroup(row: index, group: g, text: $0) }))
+                        TextField("text", text: Binding(get: { grp.text }, set: { v in ws.typing("group \(grp.id)") { ws.updateGroup(row: index, group: g, text: v) } }))
                             .textFieldStyle(.roundedBorder)
                             .frame(minWidth: 62, maxWidth: .infinity)   // longer group labels get what room is left
                         Text("lanes").font(.caption).foregroundStyle(.secondary)
@@ -567,6 +648,8 @@ struct LadderPanel: View {
     @State private var sizesText = ""
     @State private var saving = false
     @State private var saveName = ""
+    /// The lane Find Bands searches while the ladder has no ticks yet (it keeps its own lane after that).
+    @State private var findLane = 1
 
     private func fmt(_ v: [Double]) -> String { v.map(FigureLayoutEngine.formatSize).joined(separator: ", ") }
 
@@ -600,14 +683,15 @@ struct LadderPanel: View {
         let presets = LadderLibrary.all()
         let unit = p.ladder?.unit ?? ws.preset?.unit ?? "kDa"
         PanelSection(title: "Ladder") {
-            Picker("Preset", selection: Binding(get: { ws.presetID }, set: { ws.choosePreset($0) })) {
+            Picker("Preset", selection: Binding(get: { ws.preset?.id ?? "" }, set: { ws.choosePreset($0) })) {
+                if ws.preset == nil { Text(p.ladder?.name ?? "Custom").tag("") }   // the figure's own, which isn't in the library
                 Section("Protein") { ForEach(presets.filter { $0.unit == "kDa" && $0.builtin }) { Text($0.displayName).tag($0.id) } }
                 Section("DNA") { ForEach(presets.filter { $0.unit == "bp" && $0.builtin }) { Text($0.displayName).tag($0.id) } }
                 let mine = presets.filter { !$0.builtin }
                 if !mine.isEmpty { Section("Mine") { ForEach(mine) { Text($0.name).tag($0.id) } } }
             }
             .labelsHidden()
-            .help(ws.preset?.displayName ?? "")
+            .help(ws.preset?.displayName ?? p.ladder?.name ?? "")
             if let pr = ws.preset, !pr.systems.isEmpty {
                 Text("Gel & buffer").font(.caption).foregroundStyle(.secondary)
                 Picker("Gel & buffer", selection: Binding(get: { ws.system?.id ?? pr.systems[0].id }, set: { ws.chooseSystem($0) })) {
@@ -655,7 +739,7 @@ struct LadderPanel: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 TextField("Unit", text: Binding(get: { document.project.ladder?.unit ?? ws.preset?.unit ?? "kDa" },
-                                                set: { v in ws.edit("Ladder Unit") { if $0.ladder == nil { $0.ladder = Ladder() }; $0.ladder!.unit = v } }))
+                                                set: { v in ws.typing("unit") { ws.edit("Ladder Unit") { if $0.ladder == nil { $0.ladder = Ladder() }; $0.ladder!.unit = v } } }))
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 64)
             }
@@ -690,11 +774,28 @@ struct LadderPanel: View {
                     Label("Mark Ladder Bands", systemImage: "ruler").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(PrimaryButtonStyle())
-                .help("Switches to the ladder tool (K)")
+                .help("Switches to the ladder tool" + ShortcutStore.shared.hint(.toolLadder))
             }
             if bands.isEmpty {
                 Text("Each click suggests the next size in the list; press Return to accept or pick another. Skip bands that aren't ladder proteins, like the dye front.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 6) {
+                Button("Find Bands") { ws.findLadderBands(lane: findLane) }
+                    .help("Ticks every band it finds in the ladder's lane and guesses the sizes from the top. Check each one: delete or skip what isn't a ladder band.")
+                if bands.isEmpty, p.laneCount > 1 {
+                    Picker("in lane", selection: $findLane) {
+                        ForEach(1...p.laneCount, id: \.self) { Text("\($0)").tag($0) }
+                    }
+                    .fixedSize()
+                } else {
+                    Text("in lane \(ws.ladderFindLane(findLane))").foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .controlSize(.small)
+            if let note = ws.ladderFindNote {
+                Text(note).font(.caption).foregroundStyle(.secondary)
             }
             if p.strips.isEmpty {
                 ForEach(bands) { b in TickRow(ws: ws, band: b, sizes: ws.ladderSizes, unit: unit, hidden: !p.isInFigure(strip: b.strip, y: b.y)) }
@@ -719,7 +820,7 @@ struct LadderPanel: View {
                 .controlSize(.small)
                 if bands.contains(where: { $0.auto }) {
                     Label("Dashed sizes are guesses. Check each against your ladder, then confirm.", systemImage: "questionmark.circle")
-                        .font(.caption).foregroundStyle(.yellow)
+                        .font(.caption).foregroundStyle(Color.guess)
                 }
                 ForEach(tickCountNotes(p, bands), id: \.self) { note in
                     Text(note).font(.caption).foregroundStyle(.orange)
@@ -743,14 +844,19 @@ struct TickRow: View {
     var body: some View {
         HStack(spacing: 6) {
             Circle().fill(ws.selection == .tick(band.id) ? Color.yellow : Color.yellow.opacity(0.45)).frame(width: 7, height: 7)
-            Text("y \(Int(band.y))").font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+            Text("y \(Int(band.y.rounded()))").font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).fixedSize()
                 .frame(minWidth: 44, alignment: .leading)   // a tall scan has five-digit rows
             if band.ignore {
                 Text("skipped").font(.callout).foregroundStyle(.secondary).frame(width: 70, alignment: .leading)
             } else {
                 TextField("size", text: Binding(
                     get: { band.size.map(FigureLayoutEngine.formatSize) ?? "" },
-                    set: { v in ws.setTick(band.id, size: Double(v.replacingOccurrences(of: ",", with: "."))) }))
+                    set: { v in
+                        // what isn't a size changes nothing; an emptied field takes the size away
+                        let size = BandSizeText.parse(v, unit: unit, sizes: sizes)
+                        guard size != nil || v.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+                        ws.typing("tick \(band.id)") { ws.setTick(band.id, size: size) }
+                    }))
                     .textFieldStyle(.roundedBorder)
                     .font(.body.monospacedDigit())
                     .frame(width: 70)
@@ -794,7 +900,7 @@ struct NamesPanel: View {
                     Label("Name a Band", systemImage: "tag").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(PrimaryButtonStyle())
-                .help("Switches to the band-name tool (N)")
+                .help("Switches to the band-name tool" + ShortcutStore.shared.hint(.toolNames))
             }
             if list.isEmpty {
                 Text("Click the band in the lane next to the edge, then type its name.")
@@ -806,7 +912,7 @@ struct NamesPanel: View {
                         Text(ws.gelName(a.strip)).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                     }
                     HStack {
-                        TextField("name", text: Binding(get: { a.text }, set: { v in ws.updateName(a.id) { $0.text = v } }))
+                        TextField("name", text: Binding(get: { a.text }, set: { v in ws.typing("name \(a.id)") { ws.updateName(a.id) { $0.text = v } } }))
                             .textFieldStyle(.roundedBorder)
                             .onSubmit { ws.rememberName(of: a.id) }
                         Button { ws.deleteName(a.id) } label: { Image(systemName: "xmark.circle.fill") }
@@ -853,177 +959,81 @@ struct NamesPanel: View {
     }
 }
 
+/// The Figure tab: the gels, the chosen gel's image, the whole figure, each in a group of its own (`FigureGroup`).
 struct FigurePanel: View {
     @Bindable var ws: Workspace
     @ObservedObject var document: GelDocument
-    private static let keepsText = "The figure carries the original values, bit depth and color space, never resampled. Rotation and fill are off, crop only selects pixels, and brightness & contrast change the screen only."
-    private static let adjustedText = "Rotation, fill, and brightness & contrast change the exported pixels, and exports record exactly what was done."
+    private static let keepsText = "Kept: the figure carries the original values, bit depth and color space, never resampled. Rotation and fill are off, crop only selects pixels, and brightness & contrast change the screen only."
+    private static let adjustedText = "Not kept: rotation, fill, and brightness & contrast change the exported pixels, and exports record exactly what was done."
     private static let fonts = ["Arial", "Helvetica", "Helvetica Neue", "Avenir Next", "Myriad Pro", "Calibri", "Times New Roman"]
         .filter { NSFontManager.shared.availableFontFamilies.contains($0) }
 
     var body: some View {
-        let p = document.project
-        // with strips, the sections that act on one piece say which
-        let piece = p.strips.isEmpty ? "" : " · " + ws.activeName
-        let keeps = ws.activeStrict
-        PanelSection(title: "Original image") {
-            if p.strips.isEmpty {
-                // one gel: the one switch
-                Toggle(isOn: Binding(get: { ws.activeStrict }, set: { v in ws.setStrict(v) })) {
-                    Label("Keep original pixels", systemImage: keeps ? "lock.fill" : "lock.open")
+        let several = !document.project.strips.isEmpty
+        let order = FigureGroup.order(severalGels: several)
+        VStack(alignment: .leading, spacing: 20) {
+            ForEach(order, id: \.self) { group in
+                let first = group == order.first
+                switch group {
+                case .gels: GelsPanel(ws: ws, document: document, first: first)
+                case .image:
+                    FigureGroupView(title: several ? "Image · " + ws.activeName : "Image", first: first) { image }
+                case .figure:
+                    FigureGroupView(title: "Whole figure", first: first) { wholeFigure }
                 }
-                .help("A scan keeps its original values, bit depth and color space, or is adjusted.")
-                Text(keeps ? Self.keepsText : Self.adjustedText).font(.caption).foregroundStyle(.secondary)
-            } else {
-                // several gels: every gel's own switch, in stack order, whichever one is chosen
-                let problem = ws.strictProblemDetail
-                Text("Keep original pixels").font(.callout.weight(.semibold))
-                ForEach(Array(p.stackOrder.enumerated()), id: \.offset) { n, k in
-                    let on = p.isStrict(gel: k), chosen = ws.activeStrip == k
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            HStack(spacing: 6) {
-                                Image(systemName: on ? "lock.fill" : "lock.open").foregroundStyle(.secondary).frame(width: 16)
-                                Text("Gel \(n + 1)").font(.callout.weight(.semibold)).lineLimit(1).fixedSize()
-                                if k == nil {
-                                    Text("LANES").font(.system(size: 9, weight: .bold)).kerning(0.4).lineLimit(1).fixedSize()
-                                        .padding(.horizontal, 5).padding(.vertical, 2)
-                                        .background(Capsule().fill(Color.accentColor.opacity(0.28)))
-                                        .help("Its lane dividers are the ones every gel uses")
-                                }
-                                Spacer(minLength: 4)
-                            }
-                            .contentShape(Rectangle())
-                            .onTapGesture { ws.chooseGel(k) }   // a click on the name chooses the gel
-                            Toggle("Keep original pixels, Gel \(n + 1)", isOn: Binding(get: { p.isStrict(gel: k) }, set: { ws.setStrict($0, gel: k) }))
-                                .toggleStyle(.switch).labelsHidden().controlSize(.small)
-                                .help("Keep original pixels for Gel \(n + 1). A gel scanned at a slightly different size needs it off to be stretched into line.")
-                        }
-                        // what concerns this gel, under its row: what the switch means for the chosen gel, that a gel that keeps its
-                        // pixels is lined up by whole pixels, and why the gels that keep theirs can't be exported untouched
-                        if chosen { Text(on ? Self.keepsText : Self.adjustedText).font(.caption).foregroundStyle(.secondary) }
-                        if on, k != nil {
-                            Text("Lined up by whole pixels, never stretched. Turn it off to stretch this gel into line.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        if let problem, problem.gel == k {
-                            Text("Can't export untouched: \(problem.text). Turn off Keep original pixels for a gel to export.")
-                                .font(.caption).foregroundStyle(.orange)
-                        }
-                    }
-                    .padding(.horizontal, 8).padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(chosen ? Color.accentColor.opacity(0.18) : Color.ink.opacity(0.05)))
-                }
-                Text("Each gel has its own setting. The gels that keep their pixels must be stored the same way (bit depth, color).")
-                    .font(.caption).foregroundStyle(.secondary)
             }
         }
+    }
 
-        GelsPanel(ws: ws, document: document)
+    // MARK: the chosen gel's image
 
-        PanelSection(title: "Brightness & Contrast" + piece) {
+    @ViewBuilder private var image: some View {
+        if ws.activeStrict {   // why some of what follows is gray
+            Label("Pixels kept: brightness on screen only, rotation off", systemImage: "lock.fill")
+                .labelIconToTitleSpacing(5)
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.9)
+                .help("This gel keeps its original pixels. Switch it under Original pixels.")
+        }
+        VStack(alignment: .leading, spacing: 8) {
+            contrast
+            crop
+            rotate
+            pixels
+        }
+    }
+
+    private var contrast: some View {
+        InspectorCard(ws: ws, card: .contrast, summary: ws.activeProblem == nil ? ws.contrastSummary : "", problem: ws.activeProblem,
+                      help: BrightnessContrastPanel.explanation(kept: ws.activeStrict, color: ws.activeIsColor)
+                        + ["Bands are dark on light says which way the bands go. It is used for snapping, for lining gels up and finding bands, and for the sign of the signals in Measure: with the wrong setting they come out negative. The picture stays as it is."]) {
+            if let why = ws.activeProblem { Text(why).font(.caption).foregroundStyle(.orange) }
             BrightnessContrastPanel(ws: ws, document: document)
+            Toggle("Bands are dark on light", isOn: Binding(get: { ws.activeDisplay.bandsDark }, set: { v in
+                if let k = ws.activeStrip { ws.edit("Band Polarity") { $0.strips[k - 1].display.bandsDark = v } }
+                else { ws.edit("Band Polarity") { $0.display.bandsDark = v } }
+            }))
+                .help("Which way the bands go. Used for snapping, for lining gels up and finding bands, and for the sign of the signals in Measure: with the wrong setting they come out negative. The picture stays as it is.")
         }
-        .id(BrightnessContrastPanel.anchor)
+    }
 
-        PanelSection(title: "Rotate" + piece) {
-            let angle = ws.activeRotation
-            HStack {
-                Button { ws.tool = .straighten } label: { Label("Straighten…", systemImage: "level") }
-                    .help("Drag along a band row or a lane edge; the image turns to level it (R)")
-                Spacer()
-                Button("Reset") { ws.setRotation(0) }.disabled(angle == 0 || keeps)
-            }
-            .controlSize(.small)
-            HStack(spacing: 6) {
-                Text("Angle").frame(width: 64, alignment: .leading)
-                // positive turns counter-clockwise, so the counter-clockwise icon adds
-                Button { ws.setRotation(angle + 0.1) } label: { Image(systemName: "rotate.left") }.buttonStyle(.borderless)
-                    .help("Turn 0.1° counter-clockwise")
-                AngleField(value: angle) { ws.setRotation($0) }
-                    .frame(width: 68)
-                Text("°").foregroundStyle(.secondary)
-                Button { ws.setRotation(angle - 0.1) } label: { Image(systemName: "rotate.right") }.buttonStyle(.borderless)
-                    .help("Turn 0.1° clockwise")
-            }
-            .disabled(keeps)
-            Slider(value: Binding(get: { ws.activeRotation }, set: { ws.setRotation(($0 * 10).rounded() / 10) }), in: -10...10)
-                .disabled(keeps)
-            if keeps {
-                Text("Off while this gel keeps its original pixels, because rotating resamples it. Straighten asks before turning that off.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            HStack(spacing: 6) {
-                Text("Turn").frame(width: 64, alignment: .leading)
-                Button { ws.turnActive(by: 3) } label: { Image(systemName: "rotate.left.fill") }.buttonStyle(.borderless)
-                    .help("A quarter turn counter-clockwise. Lossless; this gel's crop, ticks and names start over")
-                Button("180°") { ws.turnActive(by: 2) }.controlSize(.small)
-                    .help("Half a turn, for a scan made upside down. Lossless; ticks and names turn with it")
-                Button { ws.turnActive(by: 1) } label: { Image(systemName: "rotate.right.fill") }.buttonStyle(.borderless)
-                    .help("A quarter turn clockwise. Lossless; this gel's crop, ticks and names start over")
-            }
-            HStack(spacing: 6) {
-                Text("Flip").frame(width: 64, alignment: .leading)
-                Toggle(isOn: Binding(get: { ws.isFlipped(leftRight: true) }, set: { _ in ws.flipActive(leftRight: true) })) {
-                    Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right")
-                }
-                .toggleStyle(.button).controlSize(.small)
-                .help("Flip Horizontally: mirror the gel left to right as shown, for a membrane turned over in the transfer. Lossless; marks go with the image")
-                .accessibilityLabel("Flip Horizontally")
-                Toggle(isOn: Binding(get: { ws.isFlipped(leftRight: false) }, set: { _ in ws.flipActive(leftRight: false) })) {
-                    Image(systemName: "arrow.up.and.down.righttriangle.up.righttriangle.down")
-                }
-                .toggleStyle(.button).controlSize(.small)
-                .help("Flip Vertically: mirror the gel top to bottom as shown. Lossless; marks go with the image")
-                .accessibilityLabel("Flip Vertically")
-            }
-        }
-
-        PanelSection(title: "Fill") {
-            Picker("Fill", selection: Binding(get: { document.project.fillMode }, set: { ws.setFill($0) })) {
-                Text("Match gel").tag(FillMode.background)
-                Text("White").tag(FillMode.white)
-                Text("Custom").tag(FillMode.custom)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            HStack(spacing: 8) {
-                let v = p.fillMode == .custom ? p.fillValue : p.fillMode == .white ? 1 : Double(ws.measuredBackground ?? 255) / 255
-                RoundedRectangle(cornerRadius: 4).fill(Color(white: v)).frame(width: 22, height: 16)
-                    .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Color.ink.opacity(0.25)))
-                if p.fillMode == .custom {
-                    Slider(value: Binding(get: { document.project.fillValue * 255 }, set: { ws.setFill(.custom, value: ($0 / 255 * 1000).rounded() / 1000) }), in: 0...255)
-                    Text("\(Int((p.fillValue * 255).rounded()))").font(.caption.monospacedDigit()).frame(width: 30)
-                } else {
-                    Text(p.fillMode == .white ? "Pure white (255)" : "Measured gel background (\(ws.measuredBackground ?? 0) of 255)")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                }
-            }
-            Toggle("Also paint the old gray wedges", isOn: Binding(get: { document.project.fillPadding }, set: { v in ws.edit("Wedge Fill") { $0.fillPadding = v } }))
-                .help("Flat wedges left by an earlier rotation in the source file")
-            Text("Paints the corners a rotation uncovers. Detection always ignores them.")
-                .font(.caption).foregroundStyle(.secondary)
-        }
-        .disabled(ws.pixelsKept == .all)
-
-        Toggle("Bands are dark on light", isOn: Binding(get: { ws.activeDisplay.bandsDark }, set: { v in
-            if let k = ws.activeStrip { ws.edit("Band Polarity") { $0.strips[k - 1].display.bandsDark = v } }
-            else { ws.edit("Band Polarity") { $0.display.bandsDark = v } }
-        }))
-            .help("Used for snapping and lining gels up only")
-
-        PanelSection(title: "Crop" + piece) {
-            if ws.activeStrip != nil, ws.activeStripRect == nil {
-                Text(ws.activeProblem ?? "This gel isn't in the figure.").font(.caption).foregroundStyle(.orange)
-            } else if ws.activeStrip != nil, let r = ws.activeStripRect {
+    private var crop: some View {
+        let p = document.project
+        let missing = ws.activeStrip != nil && ws.activeStripRect == nil ? ws.activeProblem ?? "This gel isn't in the figure." : nil
+        return InspectorCard(ws: ws, card: .crop, summary: missing == nil ? ws.cropSummary : "", problem: missing,
+                             help: ["Edit Crop shows the whole image with the crop box over it: drag its edges or corners. Return keeps the crop, Esc puts it back.",
+                                    ws.activeStrip == nil ? "Fit to Lanes crops around the lane dividers. Reset shows the whole image again."
+                                        : "Reset shows the whole scan again. A gel without left and right edges of its own follows \(ws.gelName(nil))'s crop.",
+                                    "A crop only selects pixels, so it works with Keep original pixels on too."]) {
+            if let missing {
+                Text(missing).font(.caption).foregroundStyle(.orange)
+            } else if let k = ws.activeStrip, let r = ws.activeStripRect {
                 HStack {
                     Button("Edit Crop") { ws.tool = .crop }
                     Button("Reset") { ws.resetCrop() }
                 }
                 .controlSize(.small)
-                let own = p.strips[ws.activeStrip! - 1].left != nil || p.strips[ws.activeStrip! - 1].right != nil
-                Text("Columns \(Int(r.x0))–\(Int(r.x1))\(own ? "" : ", following \(ws.gelName(nil))'s crop"), rows \(Int(r.y0))–\(Int(r.y1)) of \(ws.activeSize.width) × \(ws.activeSize.height) px. Return keeps the crop, Esc puts it back.")
+                let own = p.strips[k - 1].left != nil || p.strips[k - 1].right != nil
+                Text("Columns \(Int(r.x0))–\(Int(r.x1))\(own ? "" : ", following \(ws.gelName(nil))'s crop"), rows \(Int(r.y0))–\(Int(r.y1)) of \(ws.activeSize.width) × \(ws.activeSize.height) px")
                     .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             } else {
                 HStack {
@@ -1039,21 +1049,185 @@ struct FigurePanel: View {
                 Text("\(Int(c.width)) × \(Int(c.height)) px from (\(Int(c.x0)), \(Int(c.y0)))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
         }
+    }
 
-        PanelSection(title: "Font") {
-            Picker("Font", selection: Binding(get: { document.project.style.font }, set: { v in ws.edit("Font") { $0.style.font = v } })) {
-                ForEach(Self.fonts.contains(p.style.font) ? Self.fonts : Self.fonts + [p.style.font], id: \.self) { Text($0).tag($0) }
+    private var rotate: some View {
+        let p = document.project, keeps = ws.activeStrict, angle = ws.activeRotation
+        return InspectorCard(ws: ws, card: .rotate, summary: ws.rotationSummary, problem: ws.linkNote,
+                             help: ["Straighten: drag along a band row or a lane edge, and the image turns to level it. A positive angle turns counter-clockwise.",
+                                    "The angle is off while this gel keeps its original pixels, because rotating resamples it. Straighten asks before turning that off.",
+                                    "Turn and Flip only move pixels, so they always work. A quarter turn starts this gel's crop, ticks and names over; with half a turn or a flip they go with the image.",
+                                    "Fill paints the corners a rotation uncovers\(p.strips.isEmpty ? "" : ", in every gel"). Detection always ignores them."]) {
+            HStack {
+                Button { ws.tool = .straighten } label: { Label("Straighten…", systemImage: Tool.straighten.symbol) }
+                    .help("Drag along a band row or a lane edge; the image turns to level it" + ShortcutStore.shared.hint(.toolStraighten))
+                Spacer()
+                Button("Reset") { ws.setRotation(0) }.disabled(angle == 0 || keeps)
             }
-            .labelsHidden()
-            Text("Sizes are on the Aa tab and the text-size button in the tool palette.")
-                .font(.caption).foregroundStyle(.secondary)
+            .controlSize(.small)
+            HStack(spacing: 6) {
+                Text("Angle").frame(width: 64, alignment: .leading).disabled(keeps)
+                // each is disabled by itself, inside its name: a grayed icon still says what it is
+                // positive turns counter-clockwise, so the counter-clockwise icon adds
+                Button { ws.setRotation(angle + 0.1) } label: { Image(systemName: "rotate.left") }.buttonStyle(.borderless)
+                    .disabled(keeps)
+                    .hoverName("Turn 0.1° counter-clockwise")
+                AngleField(value: angle) { ws.setRotation($0) }
+                    .frame(width: 68)
+                    .disabled(keeps)
+                Text("°").foregroundStyle(.secondary)
+                Button { ws.setRotation(angle - 0.1) } label: { Image(systemName: "rotate.right") }.buttonStyle(.borderless)
+                    .disabled(keeps)
+                    .hoverName("Turn 0.1° clockwise")
+            }
+            Slider(value: Binding(get: { ws.activeRotation }, set: { ws.setRotation(($0 * 10).rounded() / 10) }), in: -10...10)
+                .disabled(keeps)
+            if keeps {
+                Text("Off while this gel keeps its original pixels.").font(.caption).foregroundStyle(.secondary)
+            }
+            if let note = ws.linkNote {   // a rotation the linked gels couldn't follow
+                Text(note).font(.caption).foregroundStyle(.orange)
+            }
+            HStack(spacing: 6) {
+                Text("Turn").frame(width: 64, alignment: .leading)
+                Button { ws.turnActive(by: 3) } label: { Image(systemName: "rotate.left.fill") }.buttonStyle(.borderless)
+                    .hoverName("Quarter turn counter-clockwise", "Lossless; this gel's crop, ticks and names start over")
+                Button("180°") { ws.turnActive(by: 2) }.controlSize(.small)
+                    .hoverName("Half a turn", "For a scan made upside down. Lossless; ticks and names turn with it", spoken: false)
+                Button { ws.turnActive(by: 1) } label: { Image(systemName: "rotate.right.fill") }.buttonStyle(.borderless)
+                    .hoverName("Quarter turn clockwise", "Lossless; this gel's crop, ticks and names start over")
+            }
+            HStack(spacing: 6) {
+                Text("Flip").frame(width: 64, alignment: .leading)
+                Toggle(isOn: Binding(get: { ws.isFlipped(leftRight: true) }, set: { _ in ws.flipActive(leftRight: true) })) {
+                    Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right")
+                }
+                .toggleStyle(.button).controlSize(.small)
+                .hoverName("Flip Horizontally", "Mirrors the gel left to right as shown, for a membrane turned over in the transfer. Lossless; marks go with the image")
+                Toggle(isOn: Binding(get: { ws.isFlipped(leftRight: false) }, set: { _ in ws.flipActive(leftRight: false) })) {
+                    Image(systemName: "arrow.up.and.down.righttriangle.up.righttriangle.down")
+                }
+                .toggleStyle(.button).controlSize(.small)
+                .hoverName("Flip Vertically", "Mirrors the gel top to bottom as shown. Lossless; marks go with the image")
+            }
+            Rectangle().fill(Color.ink.opacity(0.1)).frame(height: 1).padding(.vertical, 2)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text("Fill").font(.callout.weight(.semibold))
+                    if !p.strips.isEmpty { Text("every gel").font(.caption).foregroundStyle(.secondary) }
+                }
+                Picker("Fill", selection: Binding(get: { document.project.fillMode }, set: { ws.setFill($0) })) {
+                    Text("Match gel").tag(FillMode.background)
+                    Text("White").tag(FillMode.white)
+                    Text("Custom").tag(FillMode.custom)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                HStack(spacing: 8) {
+                    let v = p.fillMode == .custom ? p.fillValue : p.fillMode == .white ? 1 : Double(ws.measuredBackground ?? 255) / 255
+                    RoundedRectangle(cornerRadius: 4).fill(Color(white: v)).frame(width: 22, height: 16)
+                        .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Color.ink.opacity(0.25)))
+                    if p.fillMode == .custom {
+                        Slider(value: Binding(get: { document.project.fillValue * 255 }, set: { ws.setFill(.custom, value: ($0 / 255 * 1000).rounded() / 1000) }), in: 0...255)
+                        Text("\(Int((p.fillValue * 255).rounded()))").font(.caption.monospacedDigit()).frame(width: 30)
+                    } else {
+                        Text(p.fillMode == .white ? "Pure white (255)" : "Measured gel background (\(ws.measuredBackground ?? 0) of 255)")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                }
+                Toggle("Also paint the old gray wedges", isOn: Binding(get: { document.project.fillPadding }, set: { v in ws.edit("Wedge Fill") { $0.fillPadding = v } }))
+                    .help("Flat wedges left by an earlier rotation in the source file")
+            }
+            .disabled(ws.pixelsKept == .all)
         }
+    }
 
-        PanelSection(title: "Layout") {
-            LabeledSlider(title: "Gel width", value: binding(\.style.gelWidthIn, "Gel Width"), range: 1...8, step: 0.1, format: "%.1f in")
-            LabeledSlider(title: "Lines", value: binding(\.style.lineWidthPt, "Line Width"), range: 0.25...2, step: 0.05, format: "%.2f pt")
-            LabeledSlider(title: "Ticks", value: binding(\.style.tickLenPt, "Tick Length"), range: 1...8, step: 0.5, format: "%.1f pt")
-            Toggle("Border around the gel", isOn: Binding(get: { document.project.style.border }, set: { v in ws.edit("Border") { $0.style.border = v } }))
+    private var pixels: some View {
+        let p = document.project, keeps = ws.activeStrict, problem = p.strips.isEmpty ? nil : ws.strictProblemDetail
+        func said(_ text: String) -> String { "Can't export untouched: \(text). Turn off Keep original pixels for a gel to export." }
+        return InspectorCard(ws: ws, card: .pixels, summary: ws.pixelsSummary, problem: problem.map { said($0.text) },
+                             help: [Self.keepsText, Self.adjustedText]
+                                + (p.strips.isEmpty ? [] : ["Each gel has its own setting. The gels that keep their pixels must be stored the same way (bit depth, color).",
+                                                            "A gel under another that keeps its pixels is lined up by whole pixels, never stretched. Turn it off to stretch this gel into line."])) {
+            if p.strips.isEmpty {
+                // one gel: the one switch
+                Toggle(isOn: Binding(get: { ws.activeStrict }, set: { v in ws.setStrict(v) })) {
+                    Label("Keep original pixels", systemImage: keeps ? "lock.fill" : "lock.open")
+                }
+                .help("A scan keeps its original values, bit depth and color space, or is adjusted.")
+                Text(keeps ? "Exports carry the scan's own values." : "Exports carry your adjustments and say what was done.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                // several gels: every gel's own switch, in stack order, whichever one is chosen
+                Text("Keep original pixels").font(.callout.weight(.semibold))
+                ForEach(Array(p.stackOrder.enumerated()), id: \.offset) { n, k in
+                    let on = p.isStrict(gel: k), chosen = ws.activeStrip == k
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            HStack(spacing: 6) {
+                                Image(systemName: on ? "lock.fill" : "lock.open").foregroundStyle(.secondary).frame(width: 16)
+                                Text("Gel \(n + 1)").font(.callout.weight(.semibold)).lineLimit(1).fixedSize()
+                                if k == nil {
+                                    Text("LANES").font(.system(size: 9, weight: .bold)).kerning(0.4).lineLimit(1).fixedSize()
+                                        .padding(.horizontal, 5).padding(.vertical, 2)
+                                        .background(Capsule().fill(Color.accentColor.opacity(0.28)))
+                                        .help(p.lanesTagHelp)
+                                }
+                                Spacer(minLength: 4)
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture { ws.chooseGel(k) }   // a click on the name chooses the gel
+                            Toggle("Keep original pixels, Gel \(n + 1)", isOn: Binding(get: { p.isStrict(gel: k) }, set: { ws.setStrict($0, gel: k) }))
+                                .toggleStyle(.switch).labelsHidden().controlSize(.small)
+                                .help("Keep original pixels for Gel \(n + 1). A gel scanned at a slightly different size needs it off to be stretched into line.")
+                        }
+                        // why the gels that keep theirs can't be exported untouched, under the gel it is said of
+                        if let problem, problem.gel == k {
+                            Text(said(problem.text)).font(.caption).foregroundStyle(.orange)
+                        }
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(chosen ? Color.accentColor.opacity(0.18) : Color.ink.opacity(0.05)))
+                }
+            }
+        }
+    }
+
+    // MARK: the whole figure
+
+    private var wholeFigure: some View {
+        let p = document.project
+        return VStack(alignment: .leading, spacing: 8) {
+            InspectorCard(ws: ws, card: .size, summary: ws.sizeSummary, problem: ws.figureWidthNote,
+                          help: ["Gel width is the gel's width on the page. The size under it is the whole exported page, labels and margins included.",
+                                 "85 mm and 180 mm are common one-column and two-column widths. They set the gel width so the whole figure is that wide; text sizes stay as they are.",
+                                 "Lines is the width of the figure's lines and border, Ticks the length of the ladder's ticks."]) {
+                LabeledSlider(title: "Gel width", value: binding(\.style.gelWidthIn, "Gel Width"), range: Workspace.gelWidths, step: 0.1, format: "%.1f in")
+                if let size = ws.figureSizeText {
+                    HStack(spacing: 6) {
+                        Text(verbatim: size).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                            .help("The whole exported page, labels and margins included")
+                        Spacer(minLength: 4)
+                        Button("85 mm") { ws.setFigureWidth(mm: 85) }
+                            .help("A common one-column width. Sets the gel width so the whole figure is 85 mm wide; text sizes stay as they are.")
+                        Button("180 mm") { ws.setFigureWidth(mm: 180) }
+                            .help("A common two-column width. Sets the gel width so the whole figure is 180 mm wide; text sizes stay as they are.")
+                    }
+                    .controlSize(.small)
+                    if let note = ws.figureWidthNote { Text(note).font(.caption).foregroundStyle(.orange) }
+                }
+                LabeledSlider(title: "Lines", value: binding(\.style.lineWidthPt, "Line Width"), range: 0.25...2, step: 0.05, format: "%.2f pt")
+                LabeledSlider(title: "Ticks", value: binding(\.style.tickLenPt, "Tick Length"), range: 1...8, step: 0.5, format: "%.1f pt")
+                Toggle("Border around the gel", isOn: Binding(get: { document.project.style.border }, set: { v in ws.edit("Border") { $0.style.border = v } }))
+            }
+            InspectorCard(ws: ws, card: .font, summary: p.style.font,
+                          help: ["Sizes are in the Lanes and labels tab and under the text size button in the row of tools."]) {
+                Picker("Font", selection: Binding(get: { document.project.style.font }, set: { v in ws.edit("Font") { $0.style.font = v } })) {
+                    ForEach(Self.fonts.contains(p.style.font) ? Self.fonts : Self.fonts + [p.style.font], id: \.self) { Text($0).tag($0) }
+                }
+                .labelsHidden()
+            }
         }
     }
 
@@ -1062,15 +1236,23 @@ struct FigurePanel: View {
     }
 }
 
+/// A number field's binding that takes only a number other than the one it shows (`shown`, to `decimals`): leaving the field, or pressing
+/// Return in it, without a change must not round what is stored to what is shown.
+func whenChanged(_ shown: Double, decimals: Int = 2, _ set: @escaping (Double) -> Void) -> Binding<Double> {
+    Binding(get: { shown }, set: { if !(abs($0 - shown) < 0.5 / pow(10, Double(decimals))) { set($0) } })
+}
+
 /// The gels in the figure, top to bottom: which one the Figure tab acts on, adding, ordering and removing gels, and
 /// lining each one's lanes up under the lanes of the gel that has them.
 struct GelsPanel: View {
     @Bindable var ws: Workspace
     @ObservedObject var document: GelDocument
+    /// The tab's first group (no line above it).
+    var first = true
 
     var body: some View {
         let p = document.project
-        PanelSection(title: "Gels") {
+        FigureGroupView(title: "Gels", first: first, help: explanation(p)) {
             if p.strips.isEmpty {
                 HStack {
                     Text(p.image).font(.callout).lineLimit(1).truncationMode(.middle)
@@ -1078,17 +1260,17 @@ struct GelsPanel: View {
                     Button("Add Gel…") { ws.chooseGelImages() }.controlSize(.small)
                         .help("Another gel, or the other pieces of a cut membrane, to stack under this one")
                 }
-                Text("More gels go under this one, each with a line above it, and share its lanes and labels.")
-                    .font(.caption).foregroundStyle(.secondary)
             } else {
                 let order = p.stackOrder
                 VStack(spacing: 3) {
                     ForEach(Array(order.enumerated()), id: \.offset) { n, k in
                         let image = k.map { p.strips[$0 - 1].image } ?? p.image
                         GelRow(ws: ws, place: n, strip: k, image: image, chosen: ws.activeStrip == k,
-                               problem: k == nil ? ws.mainProblem : ws.stripProblems[image])
+                               problem: k == nil ? ws.mainProblem : ws.stripProblems[image],
+                               overlay: k.flatMap { p.overlaySentence(strip: $0) }, link: p.linkNote(gel: k), lanesHelp: p.lanesTagHelp)
                     }
                 }
+                Text("Click to choose, double-click to open, drag to reorder.").font(.caption).foregroundStyle(.secondary)
                 let place = p.position(of: ws.activeStrip), last = order.count - 1
                 HStack(spacing: 8) {
                     Text("Arrangement").font(.callout)
@@ -1103,95 +1285,170 @@ struct GelsPanel: View {
                 .help("Stack the gels, or put them next to each other, left to right in this order, each with its own lanes. Lanes are numbered across all of them. Each gel's shift and stretch start over when this changes.")
                 HStack {
                     Button("Add Gel…") { ws.chooseGelImages() }
-                        .help("More gels, or the other pieces of a cut membrane, at the bottom of the stack")
+                        .help(p.isSideBySide ? "More gels, at the right of the others" : "More gels, or the other pieces of a cut membrane, at the bottom of the stack")
                     Spacer()
-                    Button { ws.moveGel(from: place, to: place - 1) } label: { Image(systemName: "arrow.up") }
+                    Button { ws.moveGel(from: place, to: place - 1) } label: { Image(systemName: p.orderSymbols.earlier) }
                         .disabled(place == 0)
-                        .help("Move \(ws.activeName) up")
-                    Button { ws.moveGel(from: place, to: place + 1) } label: { Image(systemName: "arrow.down") }
+                        .hoverName("Move \(ws.activeName) \(p.isSideBySide ? "left" : "up")")
+                    Button { ws.moveGel(from: place, to: place + 1) } label: { Image(systemName: p.orderSymbols.later) }
                         .disabled(place == last)
-                        .help("Move \(ws.activeName) down")
+                        .hoverName("Move \(ws.activeName) \(p.isSideBySide ? "right" : "down")")
                     if ws.activeStrip != nil {
                         Button("Remove", role: .destructive) { ws.removeActiveGel() }
                             .help("Take \(ws.activeName) out of the figure, with its ticks and names")
                     }
                 }
                 .controlSize(.small)
+                // its own row: the one above has no room left in the inspector's width
+                HStack {
+                    Button("Add Overlay…") { ws.showAddOverlay() }
+                        .disabled(!ws.canAddOverlay)
+                        .help(ws.canAddOverlay ? "Two gray scans of the same size as one color gel, red and green, on the same lanes"
+                              : "Needs two gray gels of the same size")
+                    Spacer()
+                }
+                .controlSize(.small)
+                let linked = p.linkGroup(of: ws.activeStrip) != nil
                 Toggle("Own ladder", isOn: Binding(get: { p.hasOwnLadder(ws.activeStrip) }, set: { ws.setOwnLadder($0) }))
                     .toggleStyle(.checkbox)
                     .controlSize(.small)
-                    .disabled(place == 0)   // the top gel starts the ladder
-                    .help("Its ladder sizes start again from the top instead of carrying on from the gel above.")
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Line between gels:").font(.callout)
-                    HStack(spacing: 8) {
-                        // black or white by a click, or any color by its hex (neither segment is chosen for another color)
-                        Picker("Line between gels", selection: Binding<SeparatorColor?>(
-                            get: { p.separatorColor == .black || p.separatorColor == .white ? p.separatorColor : nil },
-                            set: { if let c = $0 { ws.setSeparatorColor(c) } })) {
-                            Text("Black").tag(Optional(SeparatorColor.black))
-                            Text("White").tag(Optional(SeparatorColor.white))
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .fixedSize()
-                        SeparatorHexField(color: p.separatorColor) { ws.setSeparatorColor($0) }
-                        Spacer(minLength: 0)
-                    }
-                    .controlSize(.small)
-                    Text("Gray figures use the color's brightness.").font(.caption).foregroundStyle(.secondary)
-                    // how thick: its own, or (not set) the Lines width under Layout, which it then shows
-                    HStack(spacing: 6) {
-                        let thickness = Binding(get: { p.effectiveSeparatorWidth }, set: { ws.setSeparatorWidth($0) })
-                        Text("Thickness").font(.callout)
-                        TextField("", value: thickness, format: .number.precision(.fractionLength(0...2)))
-                            .frame(width: 50).multilineTextAlignment(.trailing)
-                        Text("pt").foregroundStyle(.secondary)
-                        Stepper("Thickness", value: thickness, in: GelProject.separatorWidths, step: 0.25).labelsHidden()
-                        Spacer(minLength: 4)
-                        Button("Match lines") { ws.setSeparatorWidth(nil) }
-                            .disabled(p.separatorWidth == nil)
-                            .help("Make the line as thick as the figure's other lines again (Lines, under Layout), and follow them")
-                    }
-                    .controlSize(.small)
-                    .help("How thick the line between gels is, 0.25 to 10 points. Until you set it, it is as thick as the Lines width.")
+                    .disabled(place == 0 || linked)   // the top gel starts the ladder, and gels of one scan each have the whole of it
+                    .help(linked ? "Gels linked as one scan always have the same ladder, each from the top."
+                                 : "Its ladder sizes start again from the top instead of carrying on from the gel above.")
+                alignCard(p)
+                lineCard(p)
+            }
+        }
+    }
+
+    /// Lining the chosen gel up with the others, and what it shares with them.
+    private func alignCard(_ p: GelProject) -> some View {
+        let k = ws.activeStrip
+        let problem = [ws.activeProblem, k.flatMap { p.overlayNote(strip: $0) }, ws.linkNote].compactMap { $0 }
+        return InspectorCard(ws: ws, card: .align, summary: ws.alignSummary, problem: problem.isEmpty ? nil : problem.joined(separator: " "),
+                             note: ws.alignNote, help: alignExplanation(p)) {
+            if ws.activeStrip == nil { sameScanSwitch(p, nil) }
+            if let k = ws.activeStrip, k <= p.strips.count {
+                alignment(p, k)
+            } else if p.isSideBySide {
+                HStack {
+                    Button("Auto-align All") { ws.autoAlignAll() }
+                        .help("Lines every other gel up vertically with this gel, by the ladder bands both have, else by their tops")
+                    Spacer()
                 }
-                .help("The line between stacked gels, in the figure and in every export")
-                Text("Click a gel to work on it, here or in the figure (Select tool). Double-click one to see it on its own. Drag one up or down to change the order.")
-                    .font(.caption).foregroundStyle(.secondary)
-                if let k = ws.activeStrip, k <= p.strips.count {
-                    alignment(p, k)
-                } else if p.isSideBySide {
-                    HStack {
-                        Button("Auto-align All") { ws.autoAlignAll() }
-                            .help("Lines every other gel up vertically with this gel, by the ladder bands both have, else by their tops")
-                        Spacer()
-                    }
-                    .controlSize(.small)
-                    Text(ws.alignNote ?? "Every other gel is placed up or down against this one. Choose a gel to line it up; set each gel's lane dividers in its own view (double-click a gel).")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else {
-                    HStack {
-                        Button("Auto-align All") { ws.autoAlignAll() }
-                            .help("Lines every other gel up under this gel's lane dividers, wherever this gel sits")
-                        Spacer()
-                        Button { ws.nudgeActiveStrip(by: -1) } label: { Image(systemName: "arrow.left") }
-                            .help("Move the gel 1 px left, with its lane dividers, labels, ticks and names (← with nothing selected; ⇧ for 10 px)")
-                        Button { ws.nudgeActiveStrip(by: 1) } label: { Image(systemName: "arrow.right") }
-                            .help("Move the gel 1 px right (→ with nothing selected; ⇧ for 10 px)")
-                    }
-                    .controlSize(.small)
-                    HStack(spacing: 6) {
-                        Text("Shift").lineLimit(1).fixedSize()
-                        TextField("", value: Binding(get: { ws.activeShift }, set: { ws.setShift($0) }), format: .number.precision(.fractionLength(0)))
-                            .frame(width: 96).multilineTextAlignment(.trailing)   // up to -1,000,000
-                            .help("x in this gel = x in the figure + shift. Moves this gel with its lane dividers, labels, ticks and names; no other gel moves.")
-                        Text("px").foregroundStyle(.secondary)
-                        Spacer()
-                    }
-                    Text(ws.alignNote ?? "This gel's lane dividers are the ones every gel uses. Drag any gel sideways in the figure (Select tool) to line the edges up, or choose another gel to line it up on its own.")
-                        .font(.caption).foregroundStyle(.secondary)
+                .controlSize(.small)
+                Text(ws.alignNote ?? "The other gels are placed against this one.").font(.caption).foregroundStyle(.secondary)
+            } else {
+                HStack {
+                    Button("Auto-align All") { ws.autoAlignAll() }
+                        .help("Lines every other gel up under this gel's lane dividers, wherever this gel sits")
+                    Spacer()
+                    Button { ws.nudgeActiveStrip(by: -1) } label: { Image(systemName: "arrow.left") }
+                        .hoverName("Move the gel 1 px left", "With its lane dividers, labels, ticks and names. ← in the figure with the Select tool and nothing selected; ⇧ for 10 px")
+                    Button { ws.nudgeActiveStrip(by: 1) } label: { Image(systemName: "arrow.right") }
+                        .hoverName("Move the gel 1 px right", "→ in the figure with the Select tool and nothing selected; ⇧ for 10 px")
                 }
+                .controlSize(.small)
+                HStack(spacing: 6) {
+                    Text("Shift").lineLimit(1).fixedSize()
+                    TextField("", value: whenChanged(ws.activeShift, decimals: 0) { ws.setShift($0) }, format: .number.precision(.fractionLength(0)))
+                        .frame(width: 96).multilineTextAlignment(.trailing)   // up to -1,000,000
+                        .help("x in this gel = x in the figure + shift. Moves this gel with its lane dividers, labels, ticks and names; no other gel moves.")
+                    Text("px").foregroundStyle(.secondary)
+                    Spacer()
+                }
+                Text(ws.alignNote ?? "Every gel uses this gel's lane dividers.").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func lineCard(_ p: GelProject) -> some View {
+        InspectorCard(ws: ws, card: .line, summary: ws.lineSummary,
+                      help: ["The line between stacked gels, in the figure and in every export. Gray figures use the color's brightness.",
+                             "Until you set Thickness, it is as thick as the figure's other lines (Lines, under Size & lines). Match lines goes back to that."]) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    // black or white by a click, or any color by its hex (neither segment is chosen for another color)
+                    Picker("Line between gels", selection: Binding<SeparatorColor?>(
+                        get: { p.separatorColor == .black || p.separatorColor == .white ? p.separatorColor : nil },
+                        set: { if let c = $0 { ws.setSeparatorColor(c) } })) {
+                        Text("Black").tag(Optional(SeparatorColor.black))
+                        Text("White").tag(Optional(SeparatorColor.white))
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                    SeparatorHexField(color: p.separatorColor) { ws.setSeparatorColor($0) }
+                        .frame(width: 80)
+                    Spacer(minLength: 0)
+                }
+                .controlSize(.small)
+                // how thick: its own, or (not set) the Lines width under Size & lines, which it then shows
+                HStack(spacing: 6) {
+                    let thickness = Binding(get: { p.effectiveSeparatorWidth }, set: { ws.setSeparatorWidth($0) })
+                    Text("Thickness").font(.callout)
+                    TextField("", value: whenChanged(p.effectiveSeparatorWidth) { ws.setSeparatorWidth($0) }, format: .number.precision(.fractionLength(0...2)))
+                        .frame(width: 50).multilineTextAlignment(.trailing)
+                    Text("pt").foregroundStyle(.secondary)
+                    Stepper("Thickness", value: thickness, in: GelProject.separatorWidths, step: 0.25).labelsHidden()
+                    Spacer(minLength: 4)
+                    Button("Match lines") { ws.setSeparatorWidth(nil) }
+                        .disabled(p.separatorWidth == nil)
+                        .help("Make the line as thick as the figure's other lines again (Lines, under Size & lines), and follow them")
+                }
+                .controlSize(.small)
+                .help("How thick the line between gels is, 0.25 to 10 points. Until you set it, it is as thick as the Lines width.")
+            }
+            .help("The line between stacked gels, in the figure and in every export")
+        }
+    }
+
+    private func explanation(_ p: GelProject) -> [String] {
+        p.strips.isEmpty ? ["More gels go under this one, each with a line above it, and share its lanes and labels."]
+            : ["Click a gel to work on it, here or in the figure (Select tool): everything under Image acts on the chosen gel. Double-click one to see it on its own. Drag one up or down to change the order.",
+               "Side by side, every gel has its own lanes, numbered across all of them. Each gel's shift and stretch start over when the arrangement changes.",
+               "Own ladder: this gel's ladder sizes start again from the top instead of carrying on from the gel above."]
+    }
+
+    private func alignExplanation(_ p: GelProject) -> [String] {
+        let side = p.isSideBySide
+        guard ws.activeStrip != nil else {
+            return [side ? "Every other gel is placed up or down against this one. Choose a gel to line it up; each gel's own lane dividers are set with the Lane tool, on any gel."
+                    : "This gel's lane dividers are the ones every gel uses. Drag any gel sideways in the figure (Select tool) to line the edges up, or choose another gel to line it up on its own."]
+        }
+        return [side ? "Drag the gel up or down in the figure (Select tool), or Auto-align, until its bands line up with the other gels'. Its lane dividers are its own: set them on it with the Lane tool."
+                : "Drag the gel sideways in the figure (Select tool), or Auto-align, until its lanes sit between the dividers.",
+                "Stretch needs Keep original pixels off for this gel: stretching resamples it."]
+    }
+
+    /// Two channels of one scan (700 and 800): the switch that links gel `g` with another gray gel of its pixel size, and, when there
+    /// are several, which one.
+    @ViewBuilder private func sameScanSwitch(_ p: GelProject, _ g: Int?) -> some View {
+        let choices = ws.sameScanCandidates(of: g)
+        // a gel linked through an overlay is governed by the overlay's own switch
+        let linked: Int?? = p.sameScanLinked(with: g)   // either way round
+        let viaOverlay: Bool = { if case .some = linked { return false }; return p.linkGroup(of: g)?.overlay != nil }()
+        if !choices.isEmpty, !viaOverlay {
+            let key = g.map { p.strips[$0 - 1].image } ?? p.image
+            let picked = ws.sameScanPick[key].flatMap { name in choices.first { ($0.map { p.strips[$0 - 1].image } ?? p.image) == name } }
+            let other: Int? = linked ?? picked ?? choices[0]
+            Toggle(p.sameScanToggleTitle(other: other), isOn: Binding(get: { linked != nil }, set: { ws.setSameScan($0 ? .some(other) : .none, gel: g) }))
+                .toggleStyle(.checkbox).controlSize(.small)
+                .help(GelProject.sameScanHelp)
+            // which way it copies: the gel with the lanes (else the higher one) is always the one copied from
+            Text(p.sameScanCopyNote(gel: g, other: other)).font(.caption).foregroundStyle(.secondary)
+            if choices.count > 1 {
+                Picker("Same scan as", selection: Binding(get: { p.position(of: other) }, set: { place in
+                    guard let o = choices.first(where: { p.position(of: $0) == place }) else { return }
+                    if linked != nil { ws.setSameScan(.some(o), gel: g) } else { ws.sameScanPick[key] = o.map { p.strips[$0 - 1].image } ?? p.image }
+                })) {
+                    ForEach(choices.map { p.position(of: $0) }, id: \.self) { place in Text("Gel \(place + 1)").tag(place) }
+                }
+                .labelsHidden().controlSize(.small).fixedSize()
+                .help("The gel that is the other channel of this scan")
+            }
+            if p.linkToggleTitle(overlay: g ?? 0) == nil, let note = ws.linkNote {   // (an overlay's switch says it already)
+                Text(note).font(.caption).foregroundStyle(.orange)
             }
         }
     }
@@ -1206,6 +1463,22 @@ struct GelsPanel: View {
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 .help(p.strips[k - 1].image)
         }
+        if let made = p.overlaySentence(strip: k) {
+            Text(made).font(.caption).foregroundStyle(.secondary)
+        }
+        if let inverted = p.overlayNote(strip: k) {
+            Text(inverted).font(.caption).foregroundStyle(.orange)
+        }
+        // the overlay and its two scans are one membrane: one switch makes them share their crop and rotation
+        if let title = p.linkToggleTitle(overlay: k) {
+            Toggle(title, isOn: Binding(get: { p.strips[k - 1].overlay?.linked == true }, set: { ws.setLinked($0, overlay: k) }))
+                .toggleStyle(.checkbox).controlSize(.small)
+                .help(GelProject.linkToggleHelp)
+            if let note = ws.linkNote {
+                Text(note).font(.caption).foregroundStyle(.orange)
+            }
+        }
+        sameScanSwitch(p, k)
         let side = p.isSideBySide
         HStack {
             Button("Auto-align") { ws.autoAlign() }
@@ -1213,9 +1486,9 @@ struct GelsPanel: View {
                       : "Finds this gel's lanes and lines them up under the lane dividers")
             Spacer()
             Button { side ? ws.nudgeActiveStrip(byRows: -1) : ws.nudgeActiveStrip(by: -1) } label: { Image(systemName: side ? "arrow.up" : "arrow.left") }
-                .help(side ? "Move the gel 1 px up (↑ with nothing selected; ⇧ for 10 px)" : "Move the gel 1 px left (← with nothing selected; ⇧ for 10 px)")
+                .hoverName("Move the gel 1 px \(side ? "up" : "left")", "\(side ? "↑" : "←") in the figure with the Select tool and nothing selected; ⇧ for 10 px")
             Button { side ? ws.nudgeActiveStrip(byRows: 1) : ws.nudgeActiveStrip(by: 1) } label: { Image(systemName: side ? "arrow.down" : "arrow.right") }
-                .help(side ? "Move the gel 1 px down (↓ with nothing selected; ⇧ for 10 px)" : "Move the gel 1 px right (→ with nothing selected; ⇧ for 10 px)")
+                .hoverName("Move the gel 1 px \(side ? "down" : "right")", "\(side ? "↓" : "→") in the figure with the Select tool and nothing selected; ⇧ for 10 px")
         }
         .controlSize(.small)
         let a = p.effectiveAlignment(k)
@@ -1223,7 +1496,7 @@ struct GelsPanel: View {
         HStack(spacing: 6) {
             Text(side ? "Shift up/down" : "Shift").lineLimit(1).fixedSize()
                 .frame(width: 88, alignment: .leading)
-            TextField("", value: Binding(get: { a.shift }, set: { ws.setShift($0) }),
+            TextField("", value: whenChanged(a.shift) { ws.setShift($0) },
                       format: .number.precision(.fractionLength(0...2)))
                 .frame(width: 96).multilineTextAlignment(.trailing)
                 .help(side ? "y in this gel = stretch × y in the gel with the lanes + shift. A positive shift moves the gel up. No other gel moves."
@@ -1234,7 +1507,7 @@ struct GelsPanel: View {
         HStack(spacing: 6) {
             Text("Stretch").lineLimit(1).fixedSize()
                 .frame(width: 88, alignment: .leading)
-            TextField("", value: Binding(get: { ((a.scale - 1) * 10000).rounded() / 100 }, set: { ws.setScale(1 + $0 / 100) }),
+            TextField("", value: whenChanged(((a.scale - 1) * 10000).rounded() / 100) { ws.setScale(1 + $0 / 100) },
                       format: .number.precision(.fractionLength(0...2)))
                 .frame(width: 96).multilineTextAlignment(.trailing)
                 .disabled(ws.activeStrict)
@@ -1243,38 +1516,21 @@ struct GelsPanel: View {
             Text("%").foregroundStyle(.secondary)
             Spacer(minLength: 0)
         }
-        Text(ws.alignNote ?? (side ? "Drag the gel up or down in the figure (Select tool), or Auto-align, until its bands line up with the other gels'. Its lane dividers are set in its own view."
-                              : "Drag the gel sideways in the figure (Select tool), or Auto-align, until its lanes sit between the dividers."))
+        Text(ws.alignNote ?? (side ? "Drag the gel up or down in the figure, or Auto-align." : "Drag the gel sideways in the figure, or Auto-align."))
             .font(.caption).foregroundStyle(.secondary)
         if ws.activeStrict {
-            Text("Stretch needs Keep original pixels off for this gel: stretching resamples it.")
+            Text("Stretch is off while this gel keeps its original pixels.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
 }
 
-/// The line between gels as #RRGGBB, to type: RRGGBB and #RGB are fine too. It shows the color as it was normalized, and goes back to
-/// what it was when what's typed isn't a color.
-struct SeparatorHexField: View {
-    let color: SeparatorColor
-    let commit: (SeparatorColor) -> Void
-    @State private var text = ""
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        TextField("#000000", text: $text)
-            .textFieldStyle(.roundedBorder)
-            .font(.system(.callout, design: .monospaced))
-            .frame(width: 80)
-            .focused($focused)
-            .onSubmit(apply)
-            .onChange(of: focused) { _, now in if !now { apply() } }
-            .onChange(of: color, initial: true) { _, c in if !focused { text = c.hex } }
-            .help("The color of the line as #RRGGBB (RRGGBB and #RGB work too). Gray figures use its brightness.")
-    }
-
-    private func apply() {
-        if let c = SeparatorColor(parsing: text) { commit(c); text = c.hex } else { text = color.hex }
+extension GelProject {
+    /// The icons of the buttons that change the gels' order: the way the gel goes in the figure.
+    var orderSymbols: (earlier: String, later: String) { isSideBySide ? ("arrow.left", "arrow.right") : ("arrow.up", "arrow.down") }
+    /// What the LANES tag on a gel means: stacked, its dividers are every gel's; side by side every gel has its own.
+    var lanesTagHelp: String {
+        isSideBySide ? "The other gels are lined up against this one. Each gel has its own lane dividers" : "Its lane dividers are the ones every gel uses"
     }
 }
 
@@ -1287,6 +1543,12 @@ struct GelRow: View {
     let chosen: Bool
     /// Why this gel's image can't be used, if it can't.
     var problem: String?
+    /// Where an overlay gel came from (`GelProject.overlaySentence`); nil for any other gel.
+    var overlay: String?
+    /// What a linked gel follows (`GelProject.linkNote`); nil for a gel that isn't linked.
+    var link: String?
+    /// What the LANES tag means (`GelProject.lanesTagHelp`).
+    var lanesHelp = ""
     @State private var target = false
 
     var body: some View {
@@ -1299,11 +1561,20 @@ struct GelRow: View {
             if let problem {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).help(problem)
             }
+            if let link {
+                Image(systemName: "link").foregroundStyle(.secondary).help(link)
+            }
+            if let overlay {
+                Text("R+G").font(.system(size: 9, weight: .bold)).kerning(0.4).lineLimit(1).fixedSize()
+                    .padding(.horizontal, 5).padding(.vertical, 2)
+                    .background(Capsule().fill(LinearGradient(colors: [.red.opacity(0.4), .green.opacity(0.4)], startPoint: .leading, endPoint: .trailing)))
+                    .help(overlay)
+            }
             if strip == nil {
                 Text("LANES").font(.system(size: 9, weight: .bold)).kerning(0.4).lineLimit(1).fixedSize()
                     .padding(.horizontal, 5).padding(.vertical, 2)
                     .background(Capsule().fill(Color.accentColor.opacity(0.28)))
-                    .help("Its lane dividers are the ones every gel uses")
+                    .help(lanesHelp)
             }
         }
         .padding(.horizontal, 8).padding(.vertical, 5)
@@ -1326,6 +1597,67 @@ struct GelRow: View {
     }
 }
 
+/// One lane's field in the Lane labels list. Dragging the number onto another row moves the label to that lane, the ones
+/// in between moving along a lane; the lanes themselves stay where they are.
+struct LaneLabelRow: View {
+    let ws: Workspace
+    @ObservedObject var document: GelDocument
+    let lane: Int
+    let laneCount: Int
+    @State private var target = false
+
+    private var text: String {
+        guard let r = document.project.rows.firstIndex(where: { $0.type == .lanes }) else { return "" }
+        let l = document.project.rows[r].labels
+        return lane <= l.count ? l[lane - 1] : ""
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            HStack(spacing: 3) {
+                Image(systemName: "line.3.horizontal").font(.system(size: 9)).foregroundStyle(.tertiary)
+                Text("\(lane)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .frame(width: 18, alignment: .trailing)
+            }
+            .contentShape(Rectangle())
+            .help("Drag to move this label to another lane")
+            .draggable(LanePlace(lane: lane, window: ws.id)) {
+                Text(text.isEmpty ? "Lane \(lane)" : text).font(.callout).padding(6)
+            }
+            TextField("lane \(lane)", text: Binding(get: { text }, set: { v in ws.typing("lane \(lane)") { ws.setLaneLabel(lane: lane, v) } }))
+                .textFieldStyle(.roundedBorder)
+        }
+        .padding(.vertical, 1)
+        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
+            .strokeBorder(Color.accentColor.opacity(target ? 0.9 : 0), lineWidth: 1.5))
+        .contextMenu {
+            Button("Move Up") { ws.moveLaneLabel(from: lane, to: lane - 1) }.disabled(lane <= 1)
+            Button("Move Down") { ws.moveLaneLabel(from: lane, to: lane + 1) }.disabled(lane >= laneCount)
+        }
+        .dropDestination(for: LanePlace.self) { items, _ in
+            // only a label from this window's own list
+            guard let item = items.first, item.window == ws.id, item.lane != lane else { return false }
+            ws.moveLaneLabel(from: item.lane, to: lane)
+            return true
+        } isTargeted: { target = $0 }
+    }
+}
+
+/// A lane label's place, dragged within the Lane labels list.
+nonisolated struct LanePlace: Codable, Transferable {
+    var lane: Int
+    /// The window whose list it came from.
+    var window: UUID
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: .lanePlace)
+    }
+}
+
+extension UTType {
+    /// Only ever dragged inside the app, so nothing else (a text field included) takes the drop.
+    nonisolated static let lanePlace = UTType(exportedAs: "local.gelscribe.lane-place")
+}
+
 /// A gel's place in the stack, dragged within the Gels list.
 nonisolated struct GelPlace: Codable, Transferable {
     var place: Int
@@ -1344,13 +1676,38 @@ extension UTType {
 /// Brightness & contrast as in ImageJ: the display range in the file's own values over a histogram of the gel, with
 /// Auto, Reset and the range ImageJ saved. While Strict is on it changes the screen only.
 struct BrightnessContrastPanel: View {
-    static let anchor = "brightness-contrast"
+    /// The card's "?".
+    static func explanation(kept: Bool, color: Bool) -> [String] {
+        ["As in ImageJ: Minimum and Maximum set the display range over the gel's histogram, and the blue line shows how the values are drawn. Auto takes the darkest 0.1% of the gel to black and the brightest 0.1% to white.",
+         kept ? "While this gel keeps its original pixels this is on screen only, like ImageJ before Apply: exports keep the original values. Use in Exports… turns that off."
+              : "Exports use this range, and each file records it."]
+            + (color ? ["Pick a channel to set its range alone. Levels set with All apply to all three channels and replace each channel's own range. Gamma and Invert apply to all channels."] : [])
+    }
     @Bindable var ws: Workspace
     @ObservedObject var document: GelDocument
 
+    /// A colour gel's channel picker, and what the levels below act on.
+    @ViewBuilder private var channels: some View {
+        let channel = ws.contrastChannel
+        Picker("Channel", selection: Binding(get: { ws.contrastChannel }, set: { ws.contrastChannel = $0 })) {
+            ForEach(ContrastChannel.allCases) { Text($0.title).tag($0) }
+        }
+        .pickerStyle(.segmented).labelsHidden().controlSize(.small)
+        .help("Which channel the levels below set. Gamma and Invert are shared by all channels.")
+        if channel == .all {
+            if !ws.activeDisplay.channels.isEmpty {
+                Text("Levels set here replace each channel's own range.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        } else {
+            Text("\(channel.title) only: \(ws.displayRangeText)")
+                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+        }
+    }
+
     var body: some View {
-        if let stats = ws.gelStats {
-            let d = ws.activeDisplay, s = ws.valueScale
+        if let stats = ws.contrastStats {
+            let d = ws.contrastDisplay, s = ws.valueScale
             let data = stats.range                       // gray, dark to bright
             // the file's own values, low to high (reversed from gray in a white-is-zero file)
             let a = s.value(data.lowerBound), z = s.value(data.upperBound)
@@ -1358,8 +1715,9 @@ struct BrightnessContrastPanel: View {
             let r = d.range(in: s)
             let axis = min(lo, r.min)...max(hi, r.max, min(lo, r.min) + 1 / s.maxValue)
             VStack(alignment: .leading, spacing: 8) {
+                if ws.activeIsColor { channels }
                 Histogram(counts: s.inverted ? stats.counts.reversed() : stats.counts, values: lo...hi, axis: axis,
-                          display: d, scale: s)
+                          display: ws.histogramDisplay, scale: s)
                     .frame(height: 70)
                 HStack {
                     Text(s.format(axis.lowerBound))
@@ -1394,10 +1752,10 @@ struct BrightnessContrastPanel: View {
                 .controlSize(.small)
 
                 DragSlider(title: "Gamma", value: d.gamma, range: 0.3...3, format: "%.2f") { v, live in
-                    ws.changeContrast(live: live) { $0.gamma = v }
+                    ws.changeContrast(live: live, levels: false) { $0.gamma = v }
                 } end: { ws.endContrastChange() }
                 Toggle("Invert", isOn: Binding(get: { ws.activeDisplay.invert },
-                                               set: { v in ws.changeContrast { $0.invert = v } }))
+                                               set: { v in ws.changeContrast(levels: false) { $0.invert = v } }))
 
                 if ws.enhanceView, ws.activeStrip == nil {
                     HStack {
@@ -1407,14 +1765,14 @@ struct BrightnessContrastPanel: View {
                     }
                 }
                 if ws.activeStrict {
-                    Text("On screen only, like ImageJ before Apply: exports keep the original values.")
+                    Text("On screen only: exports keep the original values.")
                         .font(.caption).foregroundStyle(.secondary)
                     Button("Use in Exports…") { ws.requestContrastForExport() }
                         .controlSize(.small)
                         .disabled(d.isIdentity)
                         .help("Turns off Keep original pixels for this gel so exports show this range; each file records it")
                 } else {
-                    Text("Exports use this range (display range \(ws.displayRangeText)), and each file records it.")
+                    Text("Exports use display range \(ws.exportRangeText).")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -1481,8 +1839,8 @@ struct RangeRow: View {
                 dragging = editing
                 if !editing { end() }
             }
-            TextField("", value: Binding(get: { value.rounded() == value || scale.maxValue <= 1 ? value : value.rounded() },
-                                         set: { change($0, false) }),
+            TextField("", value: whenChanged(value.rounded() == value || scale.maxValue <= 1 ? value : value.rounded(),
+                                             decimals: scale.maxValue > 1 ? 0 : 3) { change($0, false) },
                       format: .number.grouping(.never).precision(.fractionLength(0...(scale.maxValue > 1 ? 0 : 3))))
                 .multilineTextAlignment(.trailing)
                 .font(.caption.monospacedDigit())
@@ -1535,11 +1893,25 @@ struct ExportPanel: View {
     @ObservedObject var document: GelDocument
 
     var body: some View {
-        let base = ((document.project.title?.isEmpty == false ? document.project.title! : document.project.image) as NSString).deletingPathExtension
-        PanelSection(title: "Export") {
-            if let why = ws.unreadableGel {
+        let base = ws.exportBaseName
+        PanelSection(title: ws.exportSubject.map { "Export \($0)" } ?? "Export") {
+            if let gel = ws.exportSubject {   // what these give: the gel on view, not the whole figure
+                Text("\(gel) on its own, as its view shows it, with the figure's labels. Choose Figure above the canvas to export the whole figure.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let why = ws.exportSubject == nil ? ws.unreadableGel : ws.activeProblem {
                 Label { Text(verbatim: why) } icon: { Image(systemName: "exclamationmark.triangle.fill") }
                     .font(.caption).foregroundStyle(.orange)
+            }
+            if let note = ws.mixedContrastNote {
+                Text(note).font(.caption).foregroundStyle(.secondary)
+            }
+            if let note = Workspace.guessedSizesNote(ws.guessedExportSizes) {
+                HStack(spacing: 6) {
+                    Label(note, systemImage: "questionmark.circle").font(.caption).foregroundStyle(Color.guess)
+                    Spacer(minLength: 4)
+                    Button(ws.guessedExportSizes == 1 ? "Check it" : "Check them") { ws.chooseTab(.ladder) }.controlSize(.small).fixedSize()
+                }
             }
             ExportRow(title: "PDF", detail: "Vector text, gel embedded losslessly") { ws.export(.pdf, suggestedName: base + ".pdf") }
             let resampled = ws.resampledExportDPI
@@ -1550,9 +1922,9 @@ struct ExportPanel: View {
                 ws.export(.png, suggestedName: base + ".png")
             }
             ExportRow(title: "SVG", detail: "Editable text, gel as lossless PNG") { ws.export(.svg, suggestedName: base + ".svg") }
-            Button { ws.copyFigure() } label: { Label("Copy Figure", systemImage: "doc.on.doc").frame(maxWidth: .infinity) }
+            Button { ws.copyFigure() } label: { Label(ws.copyTitle, systemImage: "doc.on.doc").frame(maxWidth: .infinity) }
                 .buttonStyle(.glass)
-                .keyboardShortcut("c", modifiers: [.command, .shift])
+                .keyboardShortcut(ShortcutStore.shared.shortcut(.copyFigure))
         }
         PanelSection(title: "Provenance") {
             Text(ws.exportInfo.description)
@@ -1598,5 +1970,51 @@ struct ExportRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// File › Add Overlay… and the Gels list's button: two gray gels of the same size made into one colour gel, red and green.
+struct AddOverlaySheet: View {
+    @Bindable var ws: Workspace
+    @ObservedObject var document: GelDocument
+
+    var body: some View {
+        let gels = ws.overlayCandidates
+        let choice = ws.overlayChoice ?? OverlayChoice(red: 0, green: 0)
+        let why = ws.overlayProblem(choice)
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Add Overlay").font(.headline)
+            Text("Two gray scans of one membrane as one color gel: the red scan's levels in red, the green scan's in green. It lines up with the red scan and goes at the bottom. A scan with dark bands on light is shown inverted, so its bands come out in its color.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+                row("Red", gels, Binding(get: { choice.red }, set: { ws.overlayChoice?.red = $0 }))
+                row("Green", gels, Binding(get: { choice.green }, set: { ws.overlayChoice?.green = $0 }))
+            }
+            if let why {
+                Text(why).font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { ws.overlayChoice = nil }
+                    .keyboardShortcut(.cancelAction)
+                Button("Add") { ws.addOverlay(choice) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(why != nil)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+    }
+
+    private func row(_ title: String, _ gels: [OverlayCandidate], _ place: Binding<Int>) -> some View {
+        GridRow {
+            Text(title).font(.callout)
+            Picker(title, selection: place) {
+                ForEach(gels, id: \.place) { Text(verbatim: $0.title).tag($0.place) }
+            }
+            .labelsHidden()
+        }
     }
 }

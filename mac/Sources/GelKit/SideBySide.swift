@@ -90,16 +90,18 @@ extension GelProject {
             for c in l.centers {
                 if let piece, c >= piece.sourceLeft, c <= piece.sourceRight { out.append(piece.toFigure(x: c, y: 0).x) } else { out.append(nil) }
             }
-            if !l.centers.isEmpty { widths.append(l.width / (piece?.scale ?? 1)) }   // in figure pixels
+            if !l.centers.isEmpty, let piece { widths.append(l.width / piece.scale) }   // in figure pixels, of the gels that are shown
         }
         return (out, widths.isEmpty ? lanes.width : widths.reduce(0, +) / Double(widths.count))
     }
 
     /// Side by side, whether gel `g` is the one the figure's ladder size labels come from: the leftmost gel with ladder ticks that have
     /// sizes. (Ticks on the other gels only guide the alignment.)
-    public func isLadderLabelGel(_ g: Int?) -> Bool {
+    /// `among`: only these gels count (a gel on its own shows its own sizes); nil = every gel.
+    public func isLadderLabelGel(_ g: Int?, among gels: [Int?]? = nil) -> Bool {
         guard isSideBySide, let l = ladder else { return true }
-        let first = stackOrder.first { s in l.bands.contains { $0.strip == s && !$0.ignore && $0.size != nil } }
+        let order = gels.map { only in stackOrder.filter { only.contains($0) } } ?? stackOrder
+        let first = order.first { s in l.bands.contains { $0.strip == s && !$0.ignore && $0.size != nil } }
         guard let first else { return true }
         return first == g
     }

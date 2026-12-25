@@ -86,7 +86,25 @@ QLabel#toolname {{ font-weight: 700; color: {c['text']}; padding-left: 8px; }}
 QFrame[card="true"] {{ background: {c['card']}; border-radius: 10px; }}
 QFrame[card="true"][chosen="true"] {{ border: 1px solid {ACCENT}; }}
 QFrame#inspector {{ background: {c['panel']}; border-left: 1px solid {c['line']}; }}
-QFrame#palette {{ background: {c['panel']}; border-right: 1px solid {c['line']}; }}
+QFrame#topbar {{ background: {c['panel']}; border-bottom: 1px solid {c['line']}; }}
+QFrame#figures {{ background: {c['panel']}; border-right: 1px solid {c['line']}; }}
+QLabel[figure="true"] {{ font-size: 11px; color: {c['dim']}; }}
+QLabel[figure="true"][chosen="true"] {{ font-weight: 600; color: {c['text']}; }}
+QLineEdit[figureName="true"] {{ font-size: 11px; padding: 1px 3px; border-radius: 4px; }}
+QLabel#place {{ font-size: 11px; font-weight: 600; color: {c['dim']}; background: {c['button']}; border-radius: 9px; padding: 3px 9px; }}
+QPushButton#badge {{ font-size: 12px; font-weight: 600; background: transparent; border: 1px solid {c['field_border']}; border-radius: 11px; padding: 3px 10px; }}
+QPushButton#badge:hover {{ background: {c['button']}; }}
+QPushButton#badge[kept="all"] {{ color: {c['ok']}; }}
+QPushButton#badge[kept="some"], QPushButton#badge[kept="none"] {{ color: {c['warn']}; }}
+QLabel[note="warn"] {{ color: {c['warn']}; font-weight: 600; }}
+QLabel[note="done"] {{ color: {c['text']}; font-weight: 600; }}
+QPushButton[tab="true"] {{ background: transparent; padding: 5px 0; border-radius: 8px; }}
+QPushButton[tab="true"]:hover {{ background: {c['button']}; }}
+QPushButton[tab="true"]:checked {{ background: {ACCENT}; }}
+QPushButton[help="true"] {{ background: transparent; border: 1px solid {c['dim']}; border-radius: 9px; padding: 0; font-size: 11px; font-weight: 600; color: {c['dim']}; }}
+QPushButton[help="true"]:hover {{ color: {c['text']}; border-color: {c['text']}; }}
+QFrame#help {{ background: {c['popup']}; border: 1px solid {c['popup_border']}; }}
+QToolButton::menu-indicator {{ image: none; }}
 QFrame#popup {{ background: {c['popup']}; border: 1px solid {c['popup_border']}; border-radius: 12px; }}
 QFrame#pill {{ background: {c['button']}; border-radius: 14px; }}
 QFrame#pill QPushButton {{ background: transparent; border-radius: 11px; padding: 3px 14px; font-weight: 600; }}
@@ -101,6 +119,14 @@ QToolButton:hover {{ background: {c['button']}; }}
 QToolButton:checked {{ background: {ACCENT}; }}
 QTabBar::tab {{ background: transparent; padding: 6px 12px; border-radius: 7px; color: {c['dim']}; }}
 QTabBar::tab:selected {{ background: {c['tab_selected']}; color: {c['text']}; }}
+QScrollBar:vertical {{ background: transparent; width: 10px; margin: 0; }}
+QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 0; }}
+QScrollBar::handle {{ background: {c['groove']}; border-radius: 3px; margin: 2px; }}
+QScrollBar::handle:vertical {{ min-height: 28px; }}
+QScrollBar::handle:horizontal {{ min-width: 28px; }}
+QScrollBar::handle:hover {{ background: {c['dim']}; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
+QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 QTabWidget::pane {{ border: 1px solid {c['line']}; border-radius: 8px; top: -1px; }}
 QPushButton[recording="true"] {{ color: {ACCENT}; border: 1px solid {ACCENT}; }}
 QPushButton[none="true"] {{ color: {c['dim']}; }}

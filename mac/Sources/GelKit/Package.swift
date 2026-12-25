@@ -2,8 +2,46 @@ import CryptoKit
 import Foundation
 import ImageIO
 
-/// A `.gelscribe` document: a folder holding `project.json` and a byte-for-byte copy of the original image (and of
-/// each stacked gel's image). Images are written once, when added, and never rewritten.
+/// JSON from outside (a file, the clipboard), checked before it is decoded.
+public enum CheckedJSON {
+    /// Apple's decoder, set to take JSON5 as `GelProject.decoder()` is, stops the program on some bytes that aren't UTF-8 instead of
+    /// failing. So the bytes must be UTF-8 text without zero bytes (UTF-16 and UTF-32 have them) that `JSONSerialization` can read;
+    /// anything else throws. A byte order mark and what JSON5 allows (NaN, comments) are taken as before.
+    public static func check(_ data: Data) throws {
+        try checkText(data)
+        if isPlain(data) { return }
+        _ = try JSONSerialization.jsonObject(with: data, options: [.json5Allowed, .fragmentsAllowed])
+    }
+
+    private static func checkText(_ data: Data) throws {
+        guard !data.contains(0), String(validating: data, as: UTF8.self) != nil else { throw GelKitError.badProject("not UTF-8 text") }
+    }
+
+    private static func isPlain(_ data: Data) -> Bool {
+        (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) != nil
+    }
+
+    public static func decode<T: Decodable>(_ type: T.Type, from data: Data, with decoder: JSONDecoder = GelProject.decoder()) throws -> T {
+        try checkText(data)
+        // plain JSON first: Apple's JSON5 reader refuses a null character written as an escape, which a label could once hold
+        if isPlain(data), let value = try? JSONDecoder().decode(type, from: data) { return value }
+        _ = try JSONSerialization.jsonObject(with: data, options: [.json5Allowed, .fragmentsAllowed])
+        return try decoder.decode(type, from: data)
+    }
+}
+
+extension FileWrapper {
+    /// The bytes of the plain file `name` in this folder; nil when there is none, or a folder or a link has that name (asking those
+    /// for their contents stops the program).
+    func fileData(_ name: String) -> Data? {
+        guard isDirectory, let f = fileWrappers?[name], f.isRegularFile else { return nil }
+        return f.regularFileContents
+    }
+}
+
+/// One figure of a `.gelscribe` document and its images. A document with one figure is a folder holding `project.json` and a
+/// byte-for-byte copy of the original image (and of each stacked gel's image); one with several has other JSON files (see
+/// `GelFigureSet`). Images are written once, when added, and never rewritten.
 public struct GelPackage: Sendable {
     public static let projectFileName = "project.json"
     public static let fileExtension = "gelscribe"
@@ -24,11 +62,43 @@ public struct GelPackage: Sendable {
     public var imageData: Data
     /// The strips' images by file name (`GelStrip.image`), byte-for-byte.
     public var stripImages: [String: Data]
+    /// The images the project's other figures use, by file name (see `GelFigureSet.package`). The package has one folder for all
+    /// of them, so a new gel can't take one of these names, a new gel with the same bytes as one of them shares its file, and
+    /// taking a gel out never deletes a file another figure still uses. Empty for a project with one figure.
+    public var otherImages: [String: Data] = [:]
 
     public init(project: GelProject, imageData: Data, stripImages: [String: Data] = [:]) {
         self.project = project
         self.imageData = imageData
         self.stripImages = stripImages
+    }
+
+    /// Names an image can't have in a package: its own JSON files (`project.json`, `figures.json`, `figure-N.json`).
+    public static func isReservedName(_ name: String) -> Bool {
+        let key = nameKey(name)
+        if key == nameKey(projectFileName) || key == nameKey(GelFigureSet.indexFileName) { return true }
+        return GelFigureSet.figureNumber(ofFile: key) != nil
+    }
+
+    /// Refuses a project one of whose images has a name only the package's own files can have.
+    static func refuseReservedNames(_ p: GelProject) throws {
+        if let bad = GelFigureSet.imageNames(p).first(where: isReservedName) {
+            throw GelKitError.badProject("an image can't be named \(bad), which is one of the project's own files")
+        }
+    }
+
+    /// What to say when an image is opened or added, from its file alone (nothing is decoded): that its orientation tag was followed, and
+    /// that only the first of its pages was read. Empty for most files.
+    public static func openingNotes(for imageData: Data) -> [String] {
+        var out: [String] = []
+        let o = SourceImage.orientation(of: imageData)
+        if o.turn != 0 || o.flip != .none {
+            let how = [o.turn != 0 ? "turned \(o.turn * 90)°" : nil, o.flip.phrase].compactMap { $0 }.joined(separator: ", ")
+            out.append("Shown \(how), as the file's orientation tag asks. Its pixels are unchanged; use Turn and Flip to change it.")
+        }
+        let pages = SourceImage.pageCount(of: imageData)
+        if pages > 1 { out.append("This file holds \(pages) images (pages). Only the first was read.") }
+        return out
     }
 
     /// Strip `k`'s image bytes (1-based).
@@ -37,15 +107,20 @@ public struct GelPackage: Sendable {
     }
 
     /// Adds another gel at the bottom of the stack: its image copied in byte-for-byte under a name of its own, lined
-    /// up at first with no shift. Returns its number in `strips`.
+    /// up at first with no shift. Returns its number in `strips`. A file that is the other LI-COR channel of a gel already there
+    /// (`X_700`, `X_800`, gray, the same pixel size) is linked to it as the same scan (`linkOtherChannel`). `invertRawScan`: a LI-COR
+    /// raw scan starts shown inverted (`DisplaySettings.startInverted`).
     @discardableResult
-    public mutating func addStrip(imageData data: Data, imageName: String) throws -> Int {
+    public mutating func addStrip(imageData data: Data, imageName: String, invertRawScan: Bool = false) throws -> Int {
         let source = try SourceImage(data: data)   // refuses non-images up front
         var name = (imageName as NSString).lastPathComponent
-        if name.isEmpty || name == "." || name == ".." || Self.sameName(name, Self.projectFileName) { name = "gel.png" }
+        if name.isEmpty || name == "." || name == ".." || Self.isReservedName(name) { name = "gel.png" }
         // names are compared without regard to capitals: the disk can't hold two that differ only in them
-        let taken = Set(([project.image, Self.projectFileName] + project.strips.map(\.image)).map(Self.nameKey))
-        if taken.contains(Self.nameKey(name)) {
+        let taken = Set(([project.image, Self.projectFileName] + project.strips.map(\.image) + otherImages.keys).map(Self.nameKey))
+        // the same scan already in another figure: one file for both (within a figure each gel keeps a file of its own, as ever)
+        if let shared = otherImages.keys.sorted().first(where: { otherImages[$0] == data && !usesImage(named: $0) }) {
+            name = shared
+        } else if taken.contains(Self.nameKey(name)) {
             let stem = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
             func numbered(_ n: Int) -> String { "\(stem)_\(n)" + (ext.isEmpty ? "" : ".\(ext)") }
             var n = 1
@@ -56,13 +131,16 @@ public struct GelPackage: Sendable {
         // a new gel starts with Keep original pixels off, so Auto-align can stretch it into line with nothing to set; the
         // lanes gel's setting stays as it is
         var strip = GelStrip(image: name, imageSHA256: hash, strict: false)
+        (strip.turn, strip.flip) = SourceImage.orientation(of: data)   // as other programs show it
         strip.display.bandsDark = project.display.bandsDark   // the same kind of scan: bands the same way round
         project.strips.append(strip)
         let k = project.strips.count
         strip.display = .initial(for: WorkingImage(source: source, project: project.stripProject(k)))
         strip.display.bandsDark = project.display.bandsDark
+        if invertRawScan { strip.display.startInverted(source) }
         project.strips[k - 1] = strip
         stripImages[name] = data
+        linkOtherChannel(k)
         return k
     }
 
@@ -80,13 +158,13 @@ public struct GelPackage: Sendable {
         guard k >= 1, k <= project.strips.count else { return nil }
         let image = project.strips[k - 1].image
         GelOps.removeStrip(&project, k)
-        guard !usesImage(named: image) else { return nil }
+        guard !usesImage(named: image), !otherImages.keys.contains(where: { Self.sameName($0, image) }) else { return nil }
         stripImages[image] = nil
         return image
     }
 
     /// Whether `url` is a `.gelscribe` package by name, the only folder in which GelScribe ever deletes a file (the copies it made
-    /// itself). A plain folder that holds a `project.json` is the user's own: whatever was taken out of the project, every file in
+    /// itself). A plain folder that holds a project's files is the user's own: whatever was taken out of the project, every file in
     /// it stays. The name that counts is where the path really leads (`.` and links followed), so a link named `.gelscribe` that
     /// leads to a plain folder doesn't count.
     public static func ownsImageCopies(in url: URL) -> Bool {
@@ -97,40 +175,54 @@ public struct GelPackage: Sendable {
     /// else (see `ownsImageCopies`), and never anything but a plain file name directly inside the package. True if it was deleted.
     @discardableResult
     public static func deleteRemovedCopy(named name: String, in url: URL) -> Bool {
-        guard ownsImageCopies(in: url), !name.isEmpty, name != ".", name != "..", !name.contains("/"), !sameName(name, projectFileName)
+        guard ownsImageCopies(in: url), !name.isEmpty, name != ".", name != "..", !name.contains("/"), !isReservedName(name)
         else { return false }
         return (try? FileManager.default.removeItem(at: url.appendingPathComponent(name))) != nil
     }
 
     /// A new, empty project around an image. Nothing is detected: the user places lanes and bands.
-    public static func create(imageData: Data, imageName: String) throws -> GelPackage {
+    /// `invertRawScan`: a LI-COR raw scan (`SourceImage.countsFromFloat`) starts shown inverted (`DisplaySettings.startInverted`).
+    public static func create(imageData: Data, imageName: String, invertRawScan: Bool = false) throws -> GelPackage {
         let source = try SourceImage(data: imageData)   // refuses non-images up front
         var name = (imageName as NSString).lastPathComponent
-        if name.isEmpty || name == "." || name == ".." || sameName(name, projectFileName) {
+        if name.isEmpty || name == "." || name == ".." || isReservedName(name) {
             name = "image" + ((imageName as NSString).pathExtension.isEmpty ? ".png" : "." + (imageName as NSString).pathExtension)
         }
         let hash = SHA256.hash(data: imageData).map { String(format: "%02x", $0) }.joined()
         let title = ((name as NSString).deletingPathExtension)
         var project = GelProject(image: name, imageSHA256: hash, title: title)
+        (project.turn, project.flip) = SourceImage.orientation(of: imageData)   // as other programs show it; lossless
         // like ImageJ, open 16-bit scans with a usable contrast (screen only while Strict is on)
         project.display = .initial(for: WorkingImage(source: source, project: project))
+        if invertRawScan { project.display.startInverted(source) }
         return GelPackage(project: project, imageData: imageData)
     }
 
-    public static func create(imageURL: URL) throws -> GelPackage {
-        try create(imageData: Data(contentsOf: imageURL), imageName: imageURL.lastPathComponent)
+    public static func create(imageURL: URL, invertRawScan: Bool = false) throws -> GelPackage {
+        try create(imageData: Data(contentsOf: imageURL), imageName: imageURL.lastPathComponent, invertRawScan: invertRawScan)
     }
 
+    /// The package's figure, or its first when it has several (every figure is read then, so a damaged one is said): to look at, not
+    /// to save. `write` refuses to put one figure where several are; `GelFigureSet` is what edits them.
     public init(fileWrapper: FileWrapper) throws {
-        guard fileWrapper.isDirectory, let files = fileWrapper.fileWrappers,
-              let pj = files[Self.projectFileName]?.regularFileContents else { throw GelKitError.badProject("no project.json") }
+        guard fileWrapper.fileWrappers?[GelFigureSet.indexFileName] != nil else {
+            try self.init(onlyFigureIn: fileWrapper)
+            return
+        }
+        self = try GelFigureSet(fileWrapper: fileWrapper).package(1)
+        otherImages = [:]
+    }
+
+    /// The figure `project.json` holds, whatever else is in the package.
+    init(onlyFigureIn fileWrapper: FileWrapper) throws {
+        guard let pj = fileWrapper.fileData(Self.projectFileName) else { throw GelKitError.badProject("no project.json") }
         let project = try Self.decodeProject(pj)
-        guard let img = files[project.image]?.regularFileContents else {
+        guard let img = fileWrapper.fileData(project.image) else {
             throw GelKitError.badProject("the image \(project.image) is missing from the package")
         }
         var strips: [String: Data] = [:]
         for s in project.strips {
-            guard let d = files[s.image]?.regularFileContents else {
+            guard let d = fileWrapper.fileData(s.image) else {
                 throw GelKitError.badProject("the gel image \(s.image) is missing from the package")
             }
             strips[s.image] = d
@@ -140,9 +232,12 @@ public struct GelPackage: Sendable {
     }
 
     private static func decodeProject(_ data: Data) throws -> GelProject {
-        do { return try GelProject.decoder().decode(GelProject.self, from: data) } catch {
+        let p: GelProject
+        do { p = try CheckedJSON.decode(GelProject.self, from: data) } catch {
             throw GelKitError.badProject("project.json can't be read")
         }
+        try refuseReservedNames(p)
+        return p
     }
 
     /// A file's size in pixels, read from its header without decoding the picture.
@@ -171,6 +266,7 @@ public struct GelPackage: Sendable {
             if case .floatImage = e { throw e }
             if case .cmykImage = e { throw e }
             if case .integerImage = e { throw e }
+            if case .tooLarge = e { throw e }
             throw GelKitError.unreadableGel(number: project.position(of: nil) + 1, file: project.image)
         }
     }
@@ -184,6 +280,7 @@ public struct GelPackage: Sendable {
             if case .floatImage = e { throw e }
             if case .cmykImage = e { throw e }
             if case .integerImage = e { throw e }
+            if case .tooLarge = e { throw e }
             throw unreadable
         }
     }
@@ -240,6 +337,9 @@ public struct GelPackage: Sendable {
         }
         var present: [String: String] = [:]   // name key → the name the folder has it under
         for name in (try? fm.contentsOfDirectory(atPath: url.path)) ?? [] { present[Self.nameKey(name)] = name }
+        guard present[Self.nameKey(GelFigureSet.indexFileName)] == nil else {
+            throw GelKitError.badProject("\(url.lastPathComponent) is a project with several figures; one figure can't be written over them")
+        }
         var missing: [(name: String, data: Data)] = []
         func check(_ name: String, _ data: Data, differs: String) throws {
             if let there = present[Self.nameKey(name)] {

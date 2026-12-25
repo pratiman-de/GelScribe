@@ -7,16 +7,18 @@ pixels (never redrawn), and the PDF gets the original samples written straight i
 from __future__ import annotations
 
 import base64
+import copy
 import io
 import math
 import struct
 import zlib
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Optional
+from typing import Iterable, Optional
 
 import numpy as np
 
+from . import links
 from .image import ImageError
 from .layout import TEXT_SCALE, FigureLayout, FigureText, ensure_gui, qfont
 from .model import GelProject, PixelRect, ValueScale, flip_phrase, format_size, sround
@@ -78,11 +80,29 @@ def changed_warnings(p: GelProject, shas: list, names: bool = True) -> list[str]
 COPIED_NOTE = "original values, copied to all three channels"
 
 
+def range_text(d, scale: ValueScale, color: bool = False) -> str:
+    """"display range 5–503 of 65535" in the file's own values. A colour gel with ranges of its own for its channels
+    (DisplaySettings.channels) gives each channel's: "display range red 6–23424, green 4–369, blue 0–65535 of 65535"."""
+    of = f" of {scale.format(scale.max_value)}"
+    if not color or d.channels.is_empty:
+        lo, hi = d.range_in(scale)
+        return f"display range {scale.format(lo)}–{scale.format(hi)}{of}"
+
+    def one(name: str, l) -> str:
+        c = copy.copy(d)
+        if l is not None:
+            c.black, c.white = l.black, l.white
+        lo, hi = c.range_in(scale)
+        return f"{name} {scale.format(lo)}–{scale.format(hi)}" + (" inverted" if l is not None and l.invert else "")
+    return "display range " + ", ".join([one("red", d.channels.red), one("green", d.channels.green),
+                                         one("blue", d.channels.blue)]) + of
+
+
 def export_info(p: GelProject, source_sha256: Optional[str], resampled_dpi: Optional[float] = None,
                 native_dpi: Optional[float] = None, scale: Optional[ValueScale] = None,
                 strips: list = (), size: Optional[tuple[int, int]] = None, storage: Optional[str] = None,
                 changed: list = (), unconverted: list = (),
-                copied: list = ()) -> ExportInfo:
+                copied: list = (), color: Iterable[int] = ()) -> ExportInfo:
     """strips: each stacked gel's (sha256, value scale) or (sha256, value scale, (width, height)), in strips order. size:
     the working image's width and height, and likewise each gel's, so the note can give the crop and rows that were
     actually used (clamped to the image); without them it gives them as stored. storage: the format the gels that
@@ -91,7 +111,9 @@ def export_info(p: GelProject, source_sha256: Optional[str], resampled_dpi: Opti
     that already. changed: the lines of changed_warnings, which the note starts with. unconverted: the gels (0 the one with
     the lanes, then the stacked ones) that were in storage's format already, which the note doesn't say were converted.
     copied: the gels that keep their original gray values in a colour figure, which the note says are copied to all three
-    channels."""
+    channels. color: the gels (0 the one with the lanes, then the stacked ones) that are colour images, whose channels may each
+    have a display range of their own."""
+    color = set(color)
     if p.crop is None:
         c = "full frame"
     else:
@@ -105,8 +127,7 @@ def export_info(p: GelProject, source_sha256: Optional[str], resampled_dpi: Opti
     if p.turn % 4:
         c = f"turned {p.turn % 4 * 90}°, {c}"
     if scale is not None:
-        lo, hi = p.display.range_in(scale)
-        levels = f"display range {scale.format(lo)}–{scale.format(hi)} of {scale.format(scale.max_value)}"
+        levels = range_text(p.display, scale, 0 in color)
     else:
         levels = f"levels {p.display.black}–{p.display.white}"
     adjusted = (f"rotation {float(p.rotate_deg)}°, {levels}, gamma {float(p.display.gamma)}"
@@ -131,7 +152,11 @@ def export_info(p: GelProject, source_sha256: Optional[str], resampled_dpi: Opti
         ladder = f" Ladder: {p.ladder.name}" + (f", apparent sizes for {p.ladder.system}" if p.ladder.system else "") + "."
     pieces = ""
     if p.strips:
-        pieces = f" {len(p.strips) + 1} separately scanned gels, {"left to right" if p.is_side_by_side else "top to bottom"}, with a {p.separator} line between each:"
+        # channels of one scan were scanned together, and an overlay is a file GelScribe made: sentences below say so
+        scans = links.scan_groups(p)
+        what = "gels" if scans or any(s.overlay is not None for s in p.strips) else "separately scanned gels"
+        way = "left to right" if p.is_side_by_side else "top to bottom"
+        pieces = f" {len(p.strips) + 1} {what}, {way}, with a {p.separator} line between each:"
         # what converting into the output's storage did: 8-bit values times 257 for 16-bit
         conversion = f"converted to {storage}" + (" (values times 257)" if storage.startswith("16-bit") else "") if storage else None
         for n, k in enumerate(p.stack_order):
@@ -182,8 +207,7 @@ def export_info(p: GelProject, source_sha256: Optional[str], resampled_dpi: Opti
             vs = strips[i][1] if i < len(strips) else None
             if not keep:   # brightness & contrast only reach the pixels of a gel that doesn't keep its original ones
                 if vs is not None:
-                    lo, hi = s.display.range_in(vs)
-                    parts.append(f"display range {vs.format(lo)}–{vs.format(hi)} of {vs.format(vs.max_value)}")
+                    parts.append(range_text(s.display, vs, k in color))
                 if s.display.gamma != 1:
                     parts.append(f"gamma {float(s.display.gamma)}")
                 if s.display.invert:
@@ -194,6 +218,13 @@ def export_info(p: GelProject, source_sha256: Optional[str], resampled_dpi: Opti
             label = f"{s.image}{h}" if names else h.strip()
             pieces += f" {n + 1}. {label + ', ' if label else ''}{', '.join(parts)};"
         pieces = pieces[:-1] + "."
+        for g in scans:
+            pieces += f" Gels {links.number_list([p.position_of(k) + 1 for k in g])} are channels of one scan."
+        # a gel GelScribe made from two scans says which they were and which colour each is
+        for k in p.stack_order:
+            line = p.overlay_sentence(k, names) if k is not None else None
+            if line:
+                pieces += " " + line
     warnings = "".join(f"{w}\n" for w in changed)
     return ExportInfo(p.title or (p.image if names else "GelScribe figure"),
                       f"{warnings}GelScribe figure. {pixels}{ladder}{hsh}{pieces}")
@@ -507,7 +538,8 @@ def svg(lay: FigureLayout, gel: Optional[np.ndarray], info: ExportInfo) -> str:
     def n(v):
         return f"{v:.3f}"
 
-    def esc(s):
+    def esc(s):   # characters XML 1.0 can't hold, even escaped, are dropped: with one of them no program opens the file
+        s = "".join(c for c in s if c in "\t\n\r" or (c >= " " and c not in "\ufffe\uffff" and not "\ud800" <= c <= "\udfff"))
         return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
     W, H = lay.size

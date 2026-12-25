@@ -12,6 +12,47 @@ from ..core.model import format_size
 
 EDITOR_WIDTH = 270
 
+#: what one of each unit is worth: lengths in bases, masses in daltons
+_UNITS = ({"bp": 1.0, "nt": 1.0, "kb": 1000.0, "kbp": 1000.0}, {"da": 1.0, "kd": 1000.0, "kda": 1000.0})
+
+
+def parse_band_size(text: str, unit: str, sizes: list) -> Optional[float]:
+    """A band size as people type it, in the ladder's unit; None for something that isn't one ("7O", 0). A unit after the number is taken
+    off ("70 kDa"; "1.5 kb" is 1500 on a ladder in bp). A comma is a decimal comma, unless exactly three digits follow it and sizes, the
+    ladder's own, are nearer to the number with thousands ("1,000" is 1000 on a ladder in bp, "1,500" is 1.5 on one in kb)."""
+    number, factor, own = text.strip().lower(), 1.0, unit.strip().lower()
+    known = [u for u in (own, *_UNITS[0], *_UNITS[1]) if u and number.endswith(u)]
+    if known:
+        typed = max(known, key=len)
+        number = number[:-len(typed)].strip()
+        kind = next((k for k in _UNITS if typed in k and own in k), None)
+        if kind is not None:
+            factor = kind[typed] / kind[own]
+
+    def value(s: str) -> Optional[float]:   # digits with at most one dot, more than zero
+        if not s or any(c not in "0123456789." for c in s) or s.count(".") > 1 or s == ".":
+            return None
+        v = float(s)
+        return v if 0 < v < float("inf") else None
+
+    def off(v: float) -> float:   # how many times too big or too small for a ladder of these sizes (1 = inside it)
+        good = [x for x in sizes if x > 0]
+        return max(v / max(good), min(good) / v, 1.0) if good else v
+    parts = number.split(",")
+    if len(parts) > 1:
+        last = parts[-1].split(".")
+        groups = [*parts[1:-1], last[0]]
+        grouped = 1 <= len(parts[0]) <= 3 and parts[0] != "0" and all(len(g) == 3 for g in groups) and len(last) <= 2
+        thousands = value(number.replace(",", "")) if grouped else None
+        decimal = value(number.replace(",", ".")) if len(parts) == 2 and len(last) == 1 else None   # it may be either
+        if thousands is not None and decimal is not None:
+            t, d = thousands * factor, decimal * factor
+            return t if off(t) <= off(d) else d
+        v = thousands if thousands is not None else decimal
+        return None if v is None else v * factor
+    v = value(number)
+    return None if v is None else v * factor
+
 
 def text_width(w: QWidget, *samples: str, pad: int = 0) -> int:
     """The widest of the sample texts in this widget's font (the app's font size and scale, not a guess in pixels) plus
@@ -55,6 +96,12 @@ class _Fit:
 
     def minimumSizeHint(self) -> QSize:
         return self._fitted(super().minimumSizeHint())
+
+
+def differs(field: QDoubleSpinBox, v: float) -> bool:
+    """Whether the field holds something else than what it shows for v. Clicked and left as it was, it must not round v to the digits it
+    has room for."""
+    return abs(field.value() - float(f"{v:.{field.decimals()}f}")) > 1e-9
 
 
 class FitDoubleSpinBox(_Fit, QDoubleSpinBox):
@@ -229,6 +276,8 @@ class SizeStepper(QWidget):
         row.addWidget(self.plus)
 
     def _typed(self):
+        if self.field.text() == format_size(self.value):   # left as it was
+            return
         try:
             self._set(float(self.field.text().replace(",", ".")))
         except ValueError:
@@ -247,7 +296,7 @@ class SizeStepper(QWidget):
 
 
 class Popup(QFrame):
-    """A small editor floating next to what was clicked; closes when you click elsewhere or press Esc."""
+    """A small editor floating next to what was clicked. However it closes, what was typed is kept (take); only Esc drops it (drop)."""
 
     def __init__(self, parent: QWidget, title: str):
         super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
@@ -260,6 +309,44 @@ class Popup(QFrame):
         t = QLabel(title)
         t.setStyleSheet("font-weight: 700; font-size: 14px;")
         self.box.addWidget(t)
+        self.finished = False
+        self.on_closed: Optional[Callable] = None              # called with this editor once it is over
+        self.on_tab: Optional[Callable[[bool], bool]] = None   # Tab (True: Shift+Tab) goes to the next label; says whether it did
+
+    def take(self, confirmed: bool) -> None:
+        """What was typed goes into the figure. confirmed: with Enter, Done or a pick, not by closing the editor some other way."""
+
+    def drop(self) -> None:
+        """Esc: nothing typed is used."""
+
+    def finish(self, keeping: bool = True, confirmed: bool = False) -> None:
+        if self.finished:
+            return
+        self.finished = True   # first: closing comes here too
+        if keeping:
+            self.take(confirmed)
+        else:
+            self.drop()
+        self.close()
+        if self.on_closed is not None:
+            self.on_closed(self)
+
+    def _instead(self, fn: Callable[[], None]) -> None:
+        """A button that does something else with the label: the typed text is not used."""
+        self.finished = True
+        fn()
+        self.close()
+        if self.on_closed is not None:
+            self.on_closed(self)
+
+    def closeEvent(self, e):   # a click elsewhere, or another app
+        self.finish()
+        super().closeEvent(e)
+
+    def focusNextPrevChild(self, forward: bool) -> bool:
+        if self.on_tab is not None and not self.finished and self.on_tab(not forward):
+            return True
+        return super().focusNextPrevChild(forward)
 
     def show_at(self, global_pos: QPoint):
         self.adjustSize()
@@ -280,7 +367,7 @@ class Popup(QFrame):
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key.Key_Escape:
-            self.close()
+            self.finish(keeping=False)
             return
         super().keyPressEvent(e)
 
@@ -300,18 +387,25 @@ class TickEditor(Popup):
 
     def __init__(self, parent, initial: Optional[float], guess: bool, suggestion: Optional[float], sizes: list[float],
                  unit: str, on_commit: Callable[[Optional[float]], None], on_skip: Callable[[], None],
-                 on_delete: Callable[[], None]):
+                 on_delete: Callable[[], None], skipped: bool = False):
         super().__init__(parent, "Band size")
-        self.on_commit = on_commit
+        self.on_commit, self.unit, self.sizes = on_commit, unit, sizes
         value = initial if initial is not None else suggestion
         row = QHBoxLayout()
-        self.field = QLineEdit(format_size(value) if value is not None else "")
-        fit_width(self.field, "10000.5", floor=110)
+        # a tick marked as no ladder band starts empty: Enter leaves it one, a size makes it a band again
+        self.field = QLineEdit(format_size(value) if value is not None and not skipped else "")
+        fit_width(self.field, "10000.5 kDa", floor=110)
+        self.field.setToolTip("Enter to confirm · Tab for the next tick, Shift+Tab for the one before")
         self.field.returnPressed.connect(self._commit)
+        self.typed = False   # something was typed, even if it says the same again: a guess typed over is the user's own
+        self.field.textEdited.connect(self._edited)
         row.addWidget(self.field)
         row.addWidget(label(unit, "caption"))
         row.addStretch(1)
         self.box.addLayout(row)
+        self.wrong = label("Not a size. The tick keeps the one it has.", "warn")
+        self.wrong.setVisible(False)
+        self.box.addWidget(self.wrong)
         if guess:
             self.box.addWidget(label("A guess from the ladder's list: confirm it or pick another.", "caption"))
         chips = QWidget()
@@ -323,10 +417,10 @@ class TickEditor(Popup):
             flow.addWidget(b)
         self.box.addWidget(chips)
         bottom = QHBoxLayout()
-        bottom.addWidget(button("Not a ladder band", lambda: (on_skip(), self.close()), "link",
+        bottom.addWidget(button("Not a ladder band", lambda: self._instead(on_skip), "link",
                                 "A click that landed on something else: it keeps no size"))
         bottom.addStretch(1)
-        bottom.addWidget(button("🗑", lambda: (on_delete(), self.close()), "danger", "Delete this tick"))
+        bottom.addWidget(button("🗑", lambda: self._instead(on_delete), "danger", "Delete this tick"))
         done = button("Done", self._commit, "primary")
         done.setDefault(True)
         bottom.addWidget(done)
@@ -337,18 +431,29 @@ class TickEditor(Popup):
         self.field.setFocus()
         self.field.selectAll()
 
+    def _size(self) -> Optional[float]:
+        return parse_band_size(self.field.text(), self.unit, self.sizes)
+
+    def _valid(self) -> bool:
+        return not self.field.text().strip() or self._size() is not None
+
+    def _edited(self):
+        self.typed = True
+        if self.wrong.isHidden() == (not self._valid()):
+            self.wrong.setVisible(not self._valid())
+            self.adjustSize()
+
     def _pick(self, s: float):
-        self.on_commit(s)
-        self.close()
+        self.field.setText(format_size(s))
+        self._commit()
 
     def _commit(self):
-        t = self.field.text().strip().replace(",", ".")
-        try:
-            v = float(t) if t else None
-        except ValueError:
-            return
-        self.on_commit(v)
-        self.close()
+        if self._valid():   # else it says what is wrong
+            self.finish(confirmed=True)
+
+    def take(self, confirmed: bool) -> None:
+        if (confirmed or self.typed) and self._valid():
+            self.on_commit(self._size())
 
 
 class NameEditor(Popup):
@@ -358,11 +463,14 @@ class NameEditor(Popup):
 
     def __init__(self, parent, text: str, marker: str, size: float, recent: list[str],
                  on_commit: Callable[[str, str], None], on_size: Callable[[float], None], on_delete: Callable[[], None],
-                 on_forget: Callable[[str], None]):
+                 on_forget: Callable[[str], None], new: bool = False):
+        """new: the name was just added by a click, so left without text it goes again."""
         super().__init__(parent, "Band name")
-        self.on_commit = on_commit
+        self.on_commit, self.on_delete = on_commit, on_delete
         self.marker = marker
+        self.new, self.was = new, (text, marker)
         self.field = LabelField(text, "Name")
+        self.field.setToolTip("Enter to finish · Tab for the next name, Shift+Tab for the one before · Ctrl+Enter starts a new line")
         self.field.submitted.connect(self._commit)
         self.box.addWidget(self.field)
         seg = QHBoxLayout()
@@ -390,7 +498,7 @@ class NameEditor(Popup):
                 flow.addWidget(b)
             self.box.addWidget(chips)
         bottom = QHBoxLayout()
-        bottom.addWidget(button("🗑  Delete", lambda: (on_delete(), self.close()), "danger"))
+        bottom.addWidget(button("🗑  Delete", lambda: self._instead(on_delete), "danger"))
         bottom.addStretch(1)
         done = button("Done", self._commit, "primary")
         bottom.addWidget(done)
@@ -406,8 +514,8 @@ class NameEditor(Popup):
             b.setChecked(key == k)
 
     def _recent(self, name):
-        self.on_commit(name, self.marker)
-        self.close()
+        self.field.setPlainText(name)
+        self._commit()
 
     def _forget_menu(self, b, name, on_forget):
         m = QMenu(self)
@@ -415,18 +523,28 @@ class NameEditor(Popup):
         m.exec(b.mapToGlobal(QPoint(0, b.height())))
 
     def _commit(self):
-        self.on_commit(self.field.text(), self.marker)
-        self.close()
+        self.finish(confirmed=True)
+
+    def take(self, confirmed: bool) -> None:
+        if confirmed or self.new or (self.field.text(), self.marker) != self.was:
+            self.on_commit(self.field.text(), self.marker)
+
+    def drop(self) -> None:
+        if self.new:
+            self.on_delete()
 
 
 class TextEditor(Popup):
     """A title, row title, group or lane label: its text and size."""
 
     def __init__(self, parent, title: str, text: str, size: float, scope: str, on_commit: Callable[[str], None],
-                 on_size: Callable[[float], None]):
+                 on_size: Callable[[float], None], has_next: bool = False):
+        """has_next: there are others of its kind, which Tab goes to."""
         super().__init__(parent, title)
-        self.on_commit = on_commit
+        self.on_commit, self.was = on_commit, text
         self.field = LabelField(text)
+        tab = "Tab for the next label, Shift+Tab for the one before · " if has_next else ""
+        self.field.setToolTip(f"Enter to finish · {tab}Ctrl+Enter starts a new line")
         self.field.submitted.connect(self._commit)
         self.box.addWidget(self.field)
         stepper = SizeStepper(size)
@@ -443,5 +561,8 @@ class TextEditor(Popup):
         self.field.focus_all()
 
     def _commit(self):
-        self.on_commit(self.field.text())
-        self.close()
+        self.finish(confirmed=True)
+
+    def take(self, confirmed: bool) -> None:
+        if self.field.text() != self.was:
+            self.on_commit(self.field.text())

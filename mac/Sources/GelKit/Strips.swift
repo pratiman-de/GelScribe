@@ -89,6 +89,11 @@ public struct StackGeometry: Sendable, Equatable {
                              left: 0, right: (cols.right - cols.left) / scale, sourceLeft: cols.left, sourceRight: cols.right, sideBySide: true)
             }
             var list = p.stackOrder.compactMap(gel)
+            // a gel that keeps its original pixels must start on a whole figure pixel, or they would be moved to fit: every gel to the left
+            // of the last such one is a whole number of pixels wide. Other gels keep their exact width.
+            if let last = list.lastIndex(where: { p.isStrict(gel: $0.strip) }) {
+                for i in 0..<last { list[i].right = max(1, list[i].right.rounded()) }
+            }
             let widths = list.reduce(0) { $0 + ($1.right - $1.left) }
             let gaps = Double(max(list.count - 1, 0))
             var sep = 1
@@ -180,8 +185,31 @@ public struct StackGeometry: Sendable, Equatable {
 
     /// Figure row of a band name at `y` in its own piece. With one image a name stays where it was put, even outside
     /// the crop; with strips, only inside its own piece (elsewhere it would point at another piece).
+    /// A stacked gel on its own (`alone`) is one piece too, but its marks still go through its place in the figure.
     public func nameY(strip: Int?, y: Double) -> Double? {
-        hasStrips ? figureY(strip: strip, y: y) : (strip == nil ? y : nil)
+        if hasStrips || pieces.first?.strip != nil { return figureY(strip: strip, y: y) }
+        return strip == nil ? y : nil
+    }
+
+    /// Gel `g` on its own (nil = the gel with the lanes): what its own view and a one-gel export show. The gel with the lanes is a
+    /// figure of its own in its own pixels, as if it were the only gel. Any other gel is its piece of the whole figure, where it
+    /// sits there (the same figure pixels, so every mark, snap and drag is worked out as in the figure), the figure cut to it in
+    /// whole pixels. Nil when that gel isn't in the figure (its image can't be read).
+    public static func alone(_ g: Int?, project p: GelProject, mainWidth: Int, mainHeight: Int,
+                             stripSizes: [(width: Int, height: Int)?]) -> StackGeometry? {
+        guard let k = g else {
+            var q = p
+            q.arrangement = .topToBottom   // on its own it is drawn in its own pixels, whatever the arrangement
+            return StackGeometry(project: q, mainWidth: mainWidth, mainHeight: mainHeight, stripSizes: [])
+        }
+        var s = StackGeometry(project: p, mainWidth: mainWidth, mainHeight: mainHeight, stripSizes: stripSizes)
+        guard let piece = s.piece(strip: k) else { return nil }
+        func clean(_ v: Double) -> Double { (v * 1e6).rounded() / 1e6 }   // a row that is exactly a whole number stays there
+        s.pieces = [piece]
+        s.crop = PixelRect(x0: clean(piece.left).rounded(.down), y0: clean(piece.top).rounded(.down),
+                           x1: max(clean(piece.right).rounded(.up), clean(piece.left).rounded(.down) + 1),
+                           y1: max(clean(piece.bottom).rounded(.up), clean(piece.top).rounded(.down) + 1))
+        return s
     }
 }
 
@@ -264,7 +292,7 @@ public enum StripStack {
     /// gels that are there are placed by their own numbers, so no other gel's picture ever takes a missing one's place; a
     /// figure that has a gel missing must not be exported (see `StackedFigure.unreadableGel`).
     public static func figureImage(main: WorkingImage, strips: [WorkingImage?], project p: GelProject, stack: StackGeometry) -> CGImage? {
-        guard stack.hasStrips else { return main.figureImage(project: p) }
+        guard stack.hasStrips || stack.pieces.first?.strip != nil else { return main.figureImage(project: p) }   // (a stacked gel alone goes on)
         func working(_ k: Int?) -> WorkingImage? {
             guard let k else { return main }
             return k >= 1 && k <= strips.count ? strips[k - 1] : nil
@@ -277,12 +305,14 @@ public enum StripStack {
         let keeping = order.filter { p.isStrict(gel: $0) && working($0) != nil }
         if keeping.isEmpty {   // none: processed and mapped to gray (RGB for a colour gel), full frame; then cut and placed like the strict pixels
             let color = order.contains { working($0)?.source.isColor == true }
-            return compose(stack: stack, like: nil, gray: outputIsGray(p) && !color, interpolate: { _ in true }) { piece in
+            // a gel on its own has no line between gels, so the line's colour doesn't make it RGB
+            let gray = (stack.hasStrips ? outputIsGray(p) : true) && !color
+            return compose(stack: stack, like: nil, gray: gray, interpolate: { _ in true }) { piece in
                 working(piece.strip).flatMap { processed(piece.strip, $0) }
             }
         }
-        // the storage: the gel with the lanes' when it keeps its pixels, else the topmost gel that does
-        guard let reference = p.isStrict(gel: nil) ? main : working(keeping[0]) else { return nil }
+        // the storage: the gel with the lanes' when it keeps its pixels (and is in this picture), else the topmost gel that does
+        guard let reference = keeping.contains(where: { $0 == nil }) ? main : working(keeping[0]) else { return nil }
         let kept = reference.source.cgImage
         for k in keeping {
             if let w = working(k), strictMismatch(main: kept, strip: w.source.cgImage) != nil { return nil }
@@ -724,6 +754,16 @@ public struct StackedFigure: @unchecked Sendable {   // CGImage-backed parts are
     public let strips: [WorkingImage?]
     public let stack: StackGeometry
     public let layout: FigureLayout
+    /// Set for one gel on its own (`alone`): that gel (nil = the gel with the lanes); nil for the whole figure.
+    public let aloneGel: Int?
+    /// One gel on its own (`alone`), not the whole figure.
+    public let isAlone: Bool
+
+    init(project p: GelProject, main: WorkingImage, strips list: [WorkingImage?], stack s: StackGeometry, aloneGel g: Int?) {
+        project = p; self.main = main; strips = list; stack = s
+        layout = FigureLayoutEngine.layout(p, imageWidth: main.width, imageHeight: main.height, stack: s)
+        aloneGel = g; isAlone = true
+    }
 
     /// `strips`: the strips' working images by their numbers (`main.strips` when attached); a list that stops early leaves
     /// the rest missing.
@@ -735,6 +775,7 @@ public struct StackedFigure: @unchecked Sendable {   // CGImage-backed parts are
         stack = StackGeometry(project: p, mainWidth: main.width, mainHeight: main.height,
                               stripSizes: list.map { $0.map { (width: $0.width, height: $0.height) } })
         layout = FigureLayoutEngine.layout(p, imageWidth: main.width, imageHeight: main.height, stack: stack)
+        aloneGel = nil; isAlone = false
     }
 
     /// The strips' working images for a package, each with its own turn, rotation and brightness & contrast.
@@ -748,6 +789,7 @@ public struct StackedFigure: @unchecked Sendable {   // CGImage-backed parts are
     /// Why this figure can't be made because a gel's image is missing, or nil: "Gel N's image (file) can't be read." for the
     /// topmost gel that's missing (N counted from the top).
     public var unreadableGel: String? {
+        if isAlone { return aloneGel.flatMap { strips[$0 - 1] == nil ? project.unreadableMessage(strip: $0) : nil } }   // only that gel counts
         let missing = strips.indices.filter { strips[$0] == nil }
         guard let k = missing.min(by: { project.position(of: $0 + 1) < project.position(of: $1 + 1) }) else { return nil }
         return project.unreadableMessage(strip: k + 1)
@@ -755,6 +797,7 @@ public struct StackedFigure: @unchecked Sendable {   // CGImage-backed parts are
 
     /// Why the gels that keep their original pixels can't be exported untouched (they must all be stored alike), or nil.
     public var strictProblem: String? {
+        if isAlone { return nil }   // one gel is always stored one way
         let p = project
         return StripStack.strictProblem(project: p, main: main.source.cgImage, strips: strips.map { $0?.source.cgImage }) {
             "gel \(p.position(of: $0) + 1)"
@@ -771,11 +814,15 @@ public struct StackedFigure: @unchecked Sendable {   // CGImage-backed parts are
     /// One line for each gel (counted from the top) whose image no longer hashes to the fingerprint taken when it was added; empty
     /// when none changed. The export goes ahead: the note starts with these lines (`ExportInfo.changedImageWarnings`).
     public var changedImageWarnings: [String] {
-        ExportInfo.changedImageWarnings(project, sourceSHA256: main.source.sha256, strips: strips.map { $0?.source.sha256 })
+        let all = ExportInfo.changedImageWarnings(project, sourceSHA256: main.source.sha256, strips: strips.map { $0?.source.sha256 })
+        guard isAlone else { return all }
+        let n = project.position(of: aloneGel) + 1
+        return all.filter { $0.hasPrefix("Warning: Gel \(n)'s image") }
     }
 
     public func info(resampledDPI: Double? = nil) -> ExportInfo {
-        ExportInfo.for(project, sourceSHA256: main.source.sha256, resampledDPI: resampledDPI,
+        if isAlone { return aloneInfo(resampledDPI: resampledDPI) }
+        return ExportInfo.for(project, sourceSHA256: main.source.sha256, resampledDPI: resampledDPI,
                        nativeDPI: resampledDPI == nil ? nil : FigureRenderer.nativeDPI(layout), scale: main.source.scale,
                        strips: strips.map { (sha256: $0?.source.sha256, scale: $0?.source.scale) },
                        size: (width: main.width, height: main.height),
@@ -798,5 +845,17 @@ public struct StackedFigure: @unchecked Sendable {   // CGImage-backed parts are
         case .svg: return Data(FigureRenderer.svg(layout, gel: gel, info: info()).utf8)
         default: return nil
         }
+    }
+}
+
+extension GelPackage {
+    /// How many ladder sizes printed in this figure nobody has confirmed yet. From the images' sizes only: nothing is decoded.
+    public var guessedLadderSizes: Int {
+        guard project.ladder?.bands.contains(where: { $0.auto }) == true, let main = fileSize(ofGel: nil) else { return 0 }
+        let size = project.workingSize(width: main.width, height: main.height)
+        let stack = StackGeometry(project: project, mainWidth: size.width, mainHeight: size.height, stripSizes: project.strips.indices.map { i in
+            fileSize(ofGel: i + 1).map { project.stripProject(i + 1).workingSize(width: $0.width, height: $0.height) }
+        })
+        return project.guessedLadderSizes(in: FigureLayoutEngine.layout(project, imageWidth: size.width, imageHeight: size.height, stack: stack))
     }
 }

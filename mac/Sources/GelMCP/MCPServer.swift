@@ -104,7 +104,7 @@ public actor MCPServer {
 
     /// One JSON-RPC message or a batch. Nil when nothing is owed (notifications, responses).
     public func handle(_ message: Data) async -> Data? {
-        guard let msg = try? JSONDecoder().decode(JSONValue.self, from: message) else {
+        guard let msg = try? JSONValue.parse(message) else {
             return encode(errorResponse(id: .null, code: -32700, message: "Parse error"))
         }
         if case .array(let batch) = msg {

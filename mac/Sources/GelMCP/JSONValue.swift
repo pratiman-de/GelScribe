@@ -24,6 +24,15 @@ public enum JSONValue: Codable, Sendable, Equatable, Hashable,
     /// handful of levels.
     public static let maxDepth = 64
 
+    /// JSON text from outside. Apple's decoder can stop the program on bytes that aren't UTF-8 instead of failing, so those are
+    /// refused first: MCP messages are UTF-8 (a zero byte means UTF-16 or UTF-32).
+    public static func parse(_ data: Data) throws -> JSONValue {
+        guard !data.contains(0), String(validating: data, as: UTF8.self) != nil else {
+            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "not UTF-8 text"))
+        }
+        return try JSONDecoder().decode(JSONValue.self, from: data)
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
         guard decoder.codingPath.count <= Self.maxDepth else {

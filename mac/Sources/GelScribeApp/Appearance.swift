@@ -29,10 +29,16 @@ enum Chrome {
                                   light: NSColor(white: 0.8, alpha: 1))   // mid gray, so the white page stands out
     /// Canvas editors: solid, so the gel and inspector don't show through the glass.
     static let popover = dynamic(dark: NSColor(white: 0.155, alpha: 1), light: NSColor(white: 0.975, alpha: 1))
+    /// The column of figures and the row of tools along the top: a little lighter than the backdrop, as a sidebar is.
+    static let sidebar = dynamic(dark: NSColor(white: 0.15, alpha: 1), light: NSColor(white: 0.9, alpha: 1))
     /// Subtle fills and borders (cards, chips, fields): white on dark, black on light, at the same opacities.
     static let ink = dynamic(dark: .white, light: .black)
     /// The histogram's well.
     static let inset = dynamic(dark: NSColor(white: 0, alpha: 0.25), light: NSColor(white: 0, alpha: 0.06))
+    /// The bubble with an icon's name: lighter than the dark panel, white on the light one.
+    static let bubble = dynamic(dark: NSColor(white: 0.27, alpha: 1), light: NSColor(white: 1, alpha: 1))
+    /// Text about guesses: yellow, as the guesses are marked; on the light panels a dark amber, since yellow can't be read there.
+    static let guess = dynamic(dark: .systemYellow, light: NSColor(srgbRed: 0.5, green: 0.36, blue: 0, alpha: 1))
 
     nonisolated static func dynamic(dark: NSColor, light: NSColor) -> NSColor {
         NSColor(name: nil) { $0.isDark ? dark : light }
@@ -42,6 +48,7 @@ enum Chrome {
 extension Color {
     static let ink = Color(nsColor: Chrome.ink)
     static let inset = Color(nsColor: Chrome.inset)
+    static let guess = Color(nsColor: Chrome.guess)
 }
 
 /// The floating panels. Dark: glass, as they always were. Light: solid near-white with a hairline edge and a soft

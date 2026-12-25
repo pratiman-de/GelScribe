@@ -293,9 +293,10 @@ def layout(p: GelProject, image_width: int, image_height: int, stack=None) -> Fi
                 v = across[0][n - 1]
                 return None if v is None else X(v)
             return None
-        if n < 1 or n > len(centers):
+        slot = p.lane_slot(n)   # the gel with the lanes on its own, from a side-by-side figure: its lanes keep their numbers there
+        if slot is None or slot[0] is not None:
             return None
-        c = centers[n - 1]
+        c = centers[slot[1] - 1]
         return X(c) if crop.x0 <= c <= crop.x1 else None
 
     lane_half = (across[1] if across is not None else p.lanes.width) * s / 2
@@ -394,9 +395,14 @@ def layout(p: GelProject, image_width: int, image_height: int, stack=None) -> Fi
             row_height += rise
             highest = 0.0   # as for lane labels
             for gi, g in enumerate(row.groups):
-                lo, hi = lane_x(g.first), lane_x(g.last)
-                if lo is None or hi is None:
+                # over the lanes of the group that show: a crop, or one gel on its own, may leave some out. A group that names a
+                # lane there isn't any more (fewer dividers now) isn't drawn, as ever
+                if g.last > p.lane_count:
                     continue
+                shown = [x for x in (lane_x(n) for n in range(g.first, g.last + 1)) if x is not None]
+                if not shown:
+                    continue
+                lo, hi = shown[0], shown[-1]
                 if row.underline:   # flat under the span, whatever the angle of the text
                     inset = lane_half * (1 - 2 * st.group_line_inset)
                     ly = -(y_above + 1.2)
@@ -443,7 +449,9 @@ def layout(p: GelProject, image_width: int, image_height: int, stack=None) -> Fi
         right = ladder.side == "right"
         edge = gel_w if right else 0
         d = 1 if right else -1
-        marks = sorted(((i, b, fy) for i, b in enumerate(ladder.bands) if not b.ignore and b.size is not None and p.is_ladder_label_gel(b.strip)
+        among = [q.strip for q in stack.pieces] if stack is not None else None
+        marks = sorted(((i, b, fy) for i, b in enumerate(ladder.bands)
+                        if not b.ignore and b.size is not None and p.is_ladder_label_gel(b.strip, among)
                         for fy in [figure_y(b.strip, b.y)] if fy is not None), key=lambda ibf: ibf[2])
         band_y = [Y(fy) for _, _, fy in marks]
         label_y = spread_1d(band_y, f.size * st.label_sep)
@@ -548,3 +556,112 @@ def layout(p: GelProject, image_width: int, image_height: int, stack=None) -> Fi
     ph = math.ceil((bbox.max_y + ty + margin) / s) * s
     return FigureLayout((pw, ph), Rect(tx, ty, gel_w, gel_h), crop, s, texts, lines, fills,
                         lw if st.border else None)
+
+
+# ---------------------------------------------------------------------------------------------------- checks on a finished layout
+
+
+def _ink(t: FigureText) -> list[tuple[float, float, float, float]]:
+    """The ink of each line of the text as (x0, y0, x1, y1) in axes turned with the text (x along it, y down from it, the figure's
+    origin at 0): texts at the same angle, as a row's labels are, can be compared there. Lines without ink are left out."""
+    a = math.radians(t.rotation)
+    u0 = t.origin[0] * math.cos(a) - t.origin[1] * math.sin(a)
+    v0 = t.origin[0] * math.sin(a) + t.origin[1] * math.cos(a)
+    px = max(1, int(math.floor(t.font.size * TEXT_SCALE + 0.5)))
+    s = t.font.size / px
+    out = []
+    for k, line in enumerate(t.lines):
+        b = _fm(t.font).tightBoundingRect(line)
+        if b.width() <= 0 or b.height() <= 0:
+            continue
+        w = text_width(line, t.font)
+        x = u0 + (0 if t.align == "left" else -w / 2 if t.align == "center" else -w) + b.left() * s
+        y = v0 + t.first_baseline + k * t.line_height + b.top() * s
+        out.append((x, y, x + b.width() * s, y + b.height() * s))
+    return out
+
+
+def _meet(a, b) -> bool:
+    w, h = min(a[2], b[2]) - max(a[0], b[0]), min(a[3], b[3]) - max(a[1], b[1])
+    # a minus sign is less than half a point thick: half of it is enough
+    return w > min(0.5, min(a[2] - a[0], b[2] - b[0]) / 2) and h > min(0.5, min(a[3] - a[1], b[3] - b[1]) / 2)
+
+
+def lane_labels_overlap(lay: FigureLayout) -> bool:
+    """Whether two lane labels of one row, or two group labels of one row, are drawn over each other. The ink of each line of text is
+    compared, at its size and angle, and has to overlap by half a point both ways, so labels that only come close don't count."""
+    rows: dict = {}
+    for t in lay.texts:
+        if t.role.kind in ("laneLabel", "groupLabel"):
+            rows.setdefault(t.role.a, []).append(t)
+    for labels in rows.values():
+        ink: dict = {}   # measured only for labels whose bounds meet
+        for i, t in enumerate(labels):
+            for j in range(i + 1, len(labels)):
+                a, b = t.bounds, labels[j].bounds
+                if not (a.min_x < b.max_x and b.min_x < a.max_x and a.min_y < b.max_y and b.min_y < a.max_y):
+                    continue
+                for k in (i, j):
+                    if k not in ink:
+                        ink[k] = _ink(labels[k])
+                if any(_meet(p, q) for p in ink[i] for q in ink[j]):
+                    return True
+    return False
+
+
+def lane_label_overlap(p: GelProject, lay: FigureLayout, image_width: int, image_height: int, stack=None) -> Optional[str]:
+    """Whether lay (this project's figure, or one gel of it) has labels of one row drawn over each other: "turn" when standing the
+    lane labels at 45° clears that, "shorten" when the labels have to be shorter or the gel wider, None when none are. image_width,
+    image_height and stack: what lay was made with."""
+    if not lane_labels_overlap(lay):
+        return None
+    from . import ops
+    turned = p.copy()
+    if not ops.set_label_angle(turned, 45) or turned.rows == p.rows:
+        return "shorten"
+    return "shorten" if lane_labels_overlap(layout(turned, image_width, image_height, stack)) else "turn"
+
+
+def guessed_ladder_sizes(p: GelProject, lay: FigureLayout) -> int:
+    """How many ladder sizes printed in lay (this project's figure, or one gel of it) nobody has confirmed yet."""
+    bands = p.ladder.bands if p.ladder is not None else []
+    return sum(1 for t in lay.texts if t.role.kind == "ladderLabel" and 0 <= t.role.a < len(bands) and bands[t.role.a].auto)
+
+
+def gel_width_for_page(target: float, lo: float, hi: float, page_width) -> float:
+    """The gel width (style.gel_width_in, inches) from lo to hi that makes the page target points wide. page_width gives the page's
+    width at a gel width. Labels and margins keep their size and the page is a whole number of gel pixels, so it is searched for: the
+    page grows smoothly with the gel and only ever drops at a step (a pixel fewer in a margin), so between a width that is too narrow
+    and one that is too wide there is one that fits. When none fits, the width that comes closest."""
+    best = [lo, math.inf]
+
+    def off(w: float) -> float:
+        d = page_width(w) - target
+        if abs(d) < best[1]:
+            best[0], best[1] = w, abs(d)
+        return d
+    a, b = lo, hi
+    if off(a) > 0:   # too wide at the narrowest: a little more gel can still take less room (ladder sizes that needn't spread)
+        w = a
+        while True:
+            w += 0.05
+            if not (w < b and w * 72 < target and off(w) > 0):
+                break
+        if not (w < b and w * 72 < target):
+            return best[0]
+        a = w
+    if off(b) <= 0:
+        return best[0]
+    for _ in range(60):
+        if best[1] <= 0.002:
+            break
+        mid = (a + b) / 2
+        if off(mid) > 0:
+            b = mid
+        else:
+            a = mid
+    for places in (100.0, 1000.0, 10000.0):   # as few decimals as do, for the project file
+        w = math.floor(best[0] * places + 0.5) / places
+        if lo <= w <= hi and abs(page_width(w) - target) < 0.05:
+            return w
+    return best[0]

@@ -38,8 +38,9 @@ public enum GelOps {
 
     /// Fallback for the CLI/LLM: detect lane centers, then place dividers midway between them.
     @discardableResult
-    public static func autoDividers(_ p: inout GelProject, _ w: WorkingImage, count: Int?, gel: Int? = nil) -> LaneFit {
-        let bandsDark = gel.map { $0 >= 1 && $0 <= p.strips.count ? p.strips[$0 - 1].display.bandsDark : p.display.bandsDark } ?? p.display.bandsDark
+    /// `bandsDark`: the polarity to look with; nil takes the gel's own setting.
+    public static func autoDividers(_ p: inout GelProject, _ w: WorkingImage, count: Int?, gel: Int? = nil, bandsDark: Bool? = nil) -> LaneFit {
+        let bandsDark = bandsDark ?? gel.map { $0 >= 1 && $0 <= p.strips.count ? p.strips[$0 - 1].display.bandsDark : p.display.bandsDark } ?? p.display.bandsDark
         let fit = Detect.lanes(in: w.darkness(bandsDark: bandsDark), count: count)
         guard fit.centers.count >= 2 else { return fit }
         let mids = zip(fit.centers, fit.centers.dropFirst()).map { ($0 + $1) / 2 }
@@ -48,6 +49,32 @@ public enum GelOps {
         p.setLanes(l, ofGel: gel)
         setDividers(&p, xs: mids, imageWidth: w.width, imageHeight: w.height, gel: gel)
         return fit
+    }
+
+    /// Dividers between the lanes of `fit` (midway between each two), the edges counting as lanes, for gel `gel` (nil: the lanes
+    /// gel; side by side a strip's own lanes). Nothing changes for fewer than two lanes.
+    public static func placeDividers(_ p: inout GelProject, _ fit: LaneFit, imageWidth: Int, imageHeight: Int, gel: Int? = nil) {
+        guard fit.centers.count >= 2 else { return }
+        let mids = zip(fit.centers, fit.centers.dropFirst()).map { ($0 + $1) / 2 }
+        var l = p.lanes(ofGel: gel)
+        l.outerLanes = true
+        p.setLanes(l, ofGel: gel)
+        setDividers(&p, xs: mids, imageWidth: imageWidth, imageHeight: imageHeight, gel: gel)
+    }
+
+    /// Whether a picture's bands look dark on a light background: most of a gel is background, so its median sits near the
+    /// background's end of the range the picture spans (0.1th to 99.9th percentile).
+    public static func bandsLookDark(_ w: WorkingImage) -> Bool {
+        let g = w.analysis
+        let lo = Double(g.percentile(0.1)), hi = Double(g.percentile(99.9)), mid = Double(g.percentile(50))
+        return mid - lo > hi - mid
+    }
+
+    /// Where that median sits in the range, from 0 (a dark background) to 1 (a light one); 0.5 for a picture of one level.
+    static func backgroundLevel(_ w: WorkingImage) -> Double {
+        let g = w.analysis
+        let lo = Double(g.percentile(0.1)), hi = Double(g.percentile(99.9)), mid = Double(g.percentile(50))
+        return hi > lo ? (mid - lo) / (hi - lo) : 0.5
     }
 
     /// Lane geometry, from dividers or (for dividerless configs) from `centers`.
@@ -70,36 +97,60 @@ public enum GelOps {
     /// screen, about the image center — the same mapping `GrayImage.rotated` uses), so they stay on their bands.
     public static func rotateMarks(_ p: inout GelProject, by delta: Double, imageWidth: Int, imageHeight: Int) {
         guard delta.isFinite, abs(delta) > 1e-9 else { return }
-        let t = delta * .pi / 180, c = cos(t), s = sin(t)
-        let cx = Double(imageWidth - 1) / 2, cy = Double(imageHeight - 1) / 2
         let H = Double(imageHeight)
-        func turn(_ x: Double, _ y: Double) -> (Double, Double) {
-            let dx = x - cx, dy = y - cy
-            return (c * dx + s * dy + cx, -s * dx + c * dy + cy)
+        // whole pixels would add up over the many small steps of a slider, so the fractions are kept
+        let centers = p.lanes.centers, shape = LaneGeometry.resolve(p.lanes, imageWidth: Double(imageWidth), imageHeight: H)
+        let now = p.effectiveRotation
+        func turnY(_ n: Int, _ y: Double) -> Double {
+            turnedRow(y, lane: n, centers: centers, shape: shape, from: now - delta, to: now, width: imageWidth, height: imageHeight)
         }
-        for i in p.lanes.dividers.indices {
-            let d = p.lanes.dividers[i]
-            let a = turn(d.xTop, 0), b = turn(d.xBottom, H), dot = turn(d.x(atY: d.dotY, height: H), d.dotY)
-            // the turned line through a and b, re-expressed by its x at the image's top and bottom rows
-            let m = abs(b.1 - a.1) < 1e-9 ? 0 : (b.0 - a.0) / (b.1 - a.1)
-            p.lanes.dividers[i].xTop = a.0 - m * a.1
-            p.lanes.dividers[i].xBottom = a.0 + m * (H - a.1)
-            p.lanes.dividers[i].dotY = dot.1
-        }
-        let centers = p.lanes.centers
+        turnDividers(&p.lanes, by: delta, width: imageWidth, height: imageHeight)
         if var l = p.ladder {
-            let x = p.isSideBySide ? p.ladderLaneX(gel: nil, lane: l.lane)?.x ?? cx
-                : l.lane >= 1 && l.lane <= centers.count ? centers[l.lane - 1] : cx
-            for i in l.bands.indices where l.bands[i].strip == nil { l.bands[i].y = turn(x, l.bands[i].y).1.rounded() }
-            if let uy = l.unitY, l.unitStrip == nil { l.unitY = turn(x, uy).1.rounded() }
+            let n = p.isSideBySide ? p.laneSlot(l.lane)?.lane ?? 1 : l.lane
+            for i in l.bands.indices where l.bands[i].strip == nil { l.bands[i].y = turnY(n, l.bands[i].y) }
+            if let uy = l.unitY, l.unitStrip == nil { l.unitY = turnY(n, uy) }
             p.ladder = l
         }
         for i in p.annotations.indices where p.annotations[i].strip == nil {
-            let x = p.annotations[i].side == .right ? (centers.last ?? cx) : (centers.first ?? cx)
-            p.annotations[i].y = turn(x, p.annotations[i].y).1.rounded()
-            if let y2 = p.annotations[i].y2 { p.annotations[i].y2 = turn(x, y2).1.rounded() }
+            let n = p.annotations[i].side == .right ? centers.count : 1
+            p.annotations[i].y = turnY(n, p.annotations[i].y)
+            if let y2 = p.annotations[i].y2 { p.annotations[i].y2 = turnY(n, y2) }
         }
+        boxesRotate(&p, strip: nil, by: delta, width: imageWidth, height: imageHeight)
         p.syncLaneCenters(imageWidth: imageWidth, imageHeight: imageHeight)
+    }
+
+    /// A row or column after a rotation, without the last digits that are only arithmetic (29.999999999999996).
+    private static func tidy(_ v: Double) -> Double { (v * 1e6).rounded() / 1e6 }
+
+    /// The row a mark at row `y` of lane `n` is on when the picture (`width`×`height`) goes from angle `a0` to `a1`, in degrees. Many
+    /// small steps end where one big one does, and back again: with dividers (`shape`) the mark is on its lane at its own row, and the
+    /// lane leans with the picture. Lanes that run straight down whatever the angle (`centers`) say only where the mark was with the
+    /// picture unrotated, so it goes there and to the new angle from there.
+    private static func turnedRow(_ y: Double, lane n: Int, centers: [Double], shape: LaneGeometry?, from a0: Double, to a1: Double,
+                                  width: Int, height: Int) -> Double {
+        let cx = Double(width - 1) / 2, cy = Double(height - 1) / 2, d = (a1 - a0) * .pi / 180
+        if let shape, n >= 1, n <= shape.count { return tidy(-sin(d) * (shape.center(n, atY: y) - cx) + cos(d) * (y - cy) + cy) }
+        let x = n >= 1 && n <= centers.count ? centers[n - 1] - cx : 0
+        let r0 = a0 * .pi / 180, r1 = a1 * .pi / 180
+        guard cos(r0) > 0.5, cos(r1) > 0.5 else { return tidy(-sin(d) * x + cos(d) * (y - cy) + cy) }   // near a quarter turn there is no such row
+        let unrotated = (y - cy + sin(r0) * x) / cos(r0)
+        return tidy(-sin(r1) * x + cos(r1) * unrotated + cy)
+    }
+
+    /// Turns the dividers of one gel's own lanes with its image (`width`×`height`), about its centre.
+    private static func turnDividers(_ l: inout Lanes, by delta: Double, width: Int, height: Int) {
+        let t = delta * .pi / 180, c = cos(t), s = sin(t), cx = Double(width - 1) / 2, cy = Double(height - 1) / 2, H = Double(height)
+        func turn(_ x: Double, _ y: Double) -> (Double, Double) { (c * (x - cx) + s * (y - cy) + cx, -s * (x - cx) + c * (y - cy) + cy) }
+        for i in l.dividers.indices {
+            let d = l.dividers[i]
+            let a = turn(d.xTop, 0), b = turn(d.xBottom, H), dot = turn(d.x(atY: d.dotY, height: H), d.dotY)
+            // the turned line through a and b, re-expressed by its x at the image's top and bottom rows
+            let m = abs(b.1 - a.1) < 1e-9 ? 0 : (b.0 - a.0) / (b.1 - a.1)
+            l.dividers[i].xTop = a.0 - m * a.1
+            l.dividers[i].xBottom = a.0 + m * (H - a.1)
+            l.dividers[i].dotY = dot.1
+        }
     }
 
     /// Sets the rotation, moving the marks by the change in the angle that actually applies.
@@ -113,10 +164,13 @@ public enum GelOps {
     /// Keep original pixels on ignores a gel's rotation (and off applies it again); marks follow either way, the strips' too
     /// (`stripSizes`: their working-image sizes by strip number, nil for a gel that isn't there, so the others keep their place).
     /// `gel`: a strip's number sets that gel's own value; nil sets the gel with the lanes', which the strips that have no
-    /// value of their own follow.
+    /// value of their own follow. Does nothing, and returns false, when a gel it turns on for is linked to gels that are rotated
+    /// (`GelProject.strictProblem(gel:)` says why).
+    @discardableResult
     public static func setStrict(_ p: inout GelProject, _ strict: Bool, gel: Int? = nil, imageWidth: Int, imageHeight: Int,
-                                 stripSizes: [(width: Int, height: Int)?] = []) {
-        if let k = gel, k < 1 || k > p.strips.count { return }
+                                 stripSizes: [(width: Int, height: Int)?] = []) -> Bool {
+        if let k = gel, k < 1 || k > p.strips.count { return false }
+        if strict, p.strictProblem(gel: gel) != nil { return false }
         let before = p.effectiveRotation
         let stripBefore = p.strips.indices.map { p.isStrict(gel: $0 + 1) ? 0 : p.strips[$0].rotateDeg }
         if let k = gel { p.strips[k - 1].strict = strict } else { p.strict = strict }
@@ -126,6 +180,7 @@ public enum GelOps {
             let now = p.isStrict(gel: i + 1) ? 0 : p.strips[i].rotateDeg
             rotateStripMarks(&p, strip: i + 1, by: now - stripBefore[i], width: size.width, height: size.height)
         }
+        return true
     }
 
     // MARK: strips
@@ -138,24 +193,35 @@ public enum GelOps {
         return a.scale * p.lanes.centers[n - 1] + a.shift
     }
 
-    /// Moves strip `k`'s ticks and names with its image when it turns by `delta` degrees (as `rotateMarks`).
-    public static func rotateStripMarks(_ p: inout GelProject, strip k: Int, by delta: Double, width: Int, height: Int) {
+    /// Moves strip `k`'s ticks, names and own dividers with its image when it turns by `delta` degrees (as `rotateMarks`).
+    /// `onLanes`: the strip's picture stands as the gel with the lanes' does, so its lanes lean as that gel's dividers do.
+    public static func rotateStripMarks(_ p: inout GelProject, strip k: Int, by delta: Double, width: Int, height: Int, onLanes: Bool = false) {
         guard delta.isFinite, abs(delta) > 1e-9, k >= 1, k <= p.strips.count else { return }
-        let t = delta * .pi / 180, c = cos(t), s = sin(t)
-        let cx = Double(width - 1) / 2, cy = Double(height - 1) / 2
-        func turnY(_ x: Double, _ y: Double) -> Double { -s * (x - cx) + c * (y - cy) + cy }
+        // stacked, the lanes gel's lanes run straight down a strip; side by side a strip has its own, which lean like its dividers
+        let side = p.isSideBySide, own = side ? p.lanes(ofGel: k) : p.lanes
+        let shape = side || onLanes ? LaneGeometry.resolve(own, imageWidth: Double(width), imageHeight: Double(height)) : nil
+        let centers = side ? own.centers : own.centers.indices.compactMap { laneX(p, lane: $0 + 1, strip: k) }
+        let now = p.isStrict(gel: k) ? 0 : p.strips[k - 1].rotateDeg
+        func turnY(_ n: Int, _ y: Double) -> Double {
+            turnedRow(y, lane: n, centers: centers, shape: shape, from: now - delta, to: now, width: width, height: height)
+        }
         if var l = p.ladder {
-            let x = laneX(p, lane: l.lane, strip: k) ?? cx
-            for i in l.bands.indices where l.bands[i].strip == k { l.bands[i].y = turnY(x, l.bands[i].y).rounded() }
-            if let uy = l.unitY, l.unitStrip == k { l.unitY = turnY(x, uy).rounded() }
+            let n = side ? p.laneSlot(l.lane)?.lane ?? 1 : l.lane
+            for i in l.bands.indices where l.bands[i].strip == k { l.bands[i].y = turnY(n, l.bands[i].y) }
+            if let uy = l.unitY, l.unitStrip == k { l.unitY = turnY(n, uy) }
             p.ladder = l
         }
-        let n = p.lanes.centers.count
         for i in p.annotations.indices where p.annotations[i].strip == k {
-            let x = laneX(p, lane: p.annotations[i].side == .right ? n : 1, strip: k) ?? cx
-            p.annotations[i].y = turnY(x, p.annotations[i].y).rounded()
-            if let y2 = p.annotations[i].y2 { p.annotations[i].y2 = turnY(x, y2).rounded() }
+            let n = p.annotations[i].side == .right ? centers.count : 1
+            p.annotations[i].y = turnY(n, p.annotations[i].y)
+            if let y2 = p.annotations[i].y2 { p.annotations[i].y2 = turnY(n, y2) }
         }
+        if var l = p.strips[k - 1].lanes, !l.dividers.isEmpty {
+            turnDividers(&l, by: delta, width: width, height: height)
+            p.strips[k - 1].lanes = l
+            p.syncLaneCenters(imageWidth: width, imageHeight: height, gel: k)
+        }
+        boxesRotate(&p, strip: k, by: delta, width: width, height: height)
     }
 
     /// Straightens strip `k` (it resamples, so it only applies while that gel doesn't keep original pixels); its marks move
@@ -164,8 +230,11 @@ public enum GelOps {
         guard k >= 1, k <= p.strips.count, degrees.isFinite else { return }
         let keeps = p.isStrict(gel: k)
         let before = keeps ? 0 : p.strips[k - 1].rotateDeg
+        // linked with the gel with the lanes and standing as it does: one picture, so the lanes lean on it as on that gel
+        let s = p.strips[k - 1]
+        let onLanes = !p.isSideBySide && p.effectiveRotation == before && p.turn == s.turn && p.flip == s.flip && p.linkGroup(of: k)?.members.contains(nil) == true
         p.strips[k - 1].rotateDeg = (degrees * 100).rounded() / 100
-        rotateStripMarks(&p, strip: k, by: (keeps ? 0 : p.strips[k - 1].rotateDeg) - before, width: width, height: height)
+        rotateStripMarks(&p, strip: k, by: (keeps ? 0 : p.strips[k - 1].rotateDeg) - before, width: width, height: height, onLanes: onLanes)
     }
 
     /// Turns a piece by quarter turns (`strip` nil = the main image). `width`×`height` is its working image before.
@@ -183,6 +252,7 @@ public enum GelOps {
             p.strips[k - 1].turn = (p.strips[k - 1].turn + q) % 4
             if var l = p.strips[k - 1].lanes {   // this gel's own lanes (side by side) turn with it, or go when lanes would run the other way
                 if q == 2 {
+                    mirrorCenters(&l, width: w)
                     l.dividers = l.dividers.map {
                         var d = $0
                         (d.xTop, d.xBottom, d.dotY) = (w - 1 - $0.xBottom, w - 1 - $0.xTop, h - 1 - $0.dotY)
@@ -210,6 +280,7 @@ public enum GelOps {
             if q != 2 { p.mainShift = 0 }   // a quarter turn swaps the gel's width and height: where it sat sideways starts over
             if q == 2 {
                 p.crop = p.crop.map { PixelRect(x0: w - $0.x1, y0: h - $0.y1, x1: w - $0.x0, y1: h - $0.y0) }
+                mirrorCenters(&p.lanes, width: w)
                 p.lanes.dividers = p.lanes.dividers.map {
                     var d = $0
                     (d.xTop, d.xBottom, d.dotY) = (w - 1 - $0.xBottom, w - 1 - $0.xTop, h - 1 - $0.dotY)
@@ -237,8 +308,15 @@ public enum GelOps {
         } else {
             removeAnnotations(&p) { $0.strip == k }   // the other names keep their own sizes
         }
+        if q == 2 { boxesHalfTurn(&p, strip: k, w: w, h: h) } else { p.measure.boxes.removeAll { $0.strip == k } }
         if k == nil && q == 2 { p.syncLaneCenters(imageWidth: W, imageHeight: H) }
         if let k, q == 2, p.strips.indices.contains(k - 1), p.strips[k - 1].lanes != nil { p.syncLaneCenters(imageWidth: W, imageHeight: H, gel: k) }
+    }
+
+    /// Lane centres mirrored left-right in a gel `w` wide, lane 1 still the leftmost. Only for lanes without dividers: with them the
+    /// centres are worked out again from those.
+    private static func mirrorCenters(_ l: inout Lanes, width w: Double) {
+        if l.dividers.isEmpty { l.centers = l.centers.reversed().map { w - 1 - $0 } }
     }
 
     /// Mirrors a piece (`strip` nil = the main image), `leftRight` or top-bottom as the gel is shown, after its quarter turns;
@@ -257,6 +335,7 @@ public enum GelOps {
         let acrossScreen = leftRight   // true: the working image is mirrored left-right, else top-bottom
         func negated(_ degrees: Double) -> Double { degrees == 0 ? 0 : -degrees }   // (no -0 in the file)
         func mirrored(_ lanes: inout Lanes) {
+            if acrossScreen { mirrorCenters(&lanes, width: w) }
             lanes.dividers = lanes.dividers.map {
                 var d = $0
                 if acrossScreen { (d.xTop, d.xBottom) = (w - 1 - $0.xTop, w - 1 - $0.xBottom) }
@@ -299,6 +378,7 @@ public enum GelOps {
                 if let y2 = p.annotations[i].y2 { p.annotations[i].y2 = h - 1 - y2 }
             }
         }
+        boxesMirror(&p, strip: k, leftRight: acrossScreen, w: w, h: h)
         if k == nil { p.syncLaneCenters(imageWidth: W, imageHeight: H) }
         if let k, p.strips[k - 1].lanes != nil { p.syncLaneCenters(imageWidth: W, imageHeight: H, gel: k) }
     }
@@ -306,6 +386,8 @@ public enum GelOps {
     /// Takes strip `k` out, with its ticks and names; the gels under it move up one.
     public static func removeStrip(_ p: inout GelProject, _ k: Int) {
         guard k >= 1, k <= p.strips.count else { return }
+        let before = p
+        defer { p.dropLinksMadeByRemoving(from: before) }
         if k - 1 < p.mainSlot { p.mainPosition = p.mainSlot - 1 }
         p.strips.remove(at: k - 1)
         func renumber(_ s: Int?) -> Int? { s.map { $0 > k ? $0 - 1 : $0 } }
@@ -317,6 +399,8 @@ public enum GelOps {
         }
         removeAnnotations(&p) { $0.strip == k }   // before renumbering; the other names keep their own sizes
         for i in p.annotations.indices { p.annotations[i].strip = renumber(p.annotations[i].strip) }
+        p.measure.boxes.removeAll { $0.strip == k }
+        for i in p.measure.boxes.indices { p.measure.boxes[i].strip = renumber(p.measure.boxes[i].strip) }
     }
 
     /// Moves the gel at place `from` in the stack (counted from the top, from 0) to place `to`; the others keep their
@@ -349,6 +433,8 @@ public enum GelOps {
         }
         removeAnnotations(&p) { !follows($0.strip) }
         for i in p.annotations.indices { p.annotations[i].strip = p.annotations[i].strip.flatMap { number[$0] } }
+        p.measure.boxes.removeAll { !follows($0.strip) }
+        for i in p.measure.boxes.indices { p.measure.boxes[i].strip = p.measure.boxes[i].strip.flatMap { number[$0] } }
     }
 
     /// The rotation change that levels a line drawn from a to b: to horizontal if it's flatter than 45°, else vertical.
@@ -425,6 +511,26 @@ public enum GelOps {
         return true
     }
 
+    /// Moves lane `from`'s label to lane `to` (both from 1) in the row of lane labels, the labels in between moving one lane
+    /// along, as when reordering a list; a label's own text size goes with it. Lanes, dividers and group rows stay put.
+    /// Returns false, changing nothing, when there's no such row or lane, or `from == to`.
+    @discardableResult
+    public static func moveLaneLabel(_ p: inout GelProject, from: Int, to: Int) -> Bool {
+        guard from != to, let r = p.rows.firstIndex(where: { $0.type == .lanes }) else { return false }
+        let n = max(p.laneCount, p.rows[r].labels.count)
+        guard (1...max(n, 1)).contains(from), (1...max(n, 1)).contains(to) else { return false }
+        if p.rows[r].labels.count < n { p.rows[r].labels += Array(repeating: "", count: n - p.rows[r].labels.count) }
+        var order = Array(1...n)   // order[i] is the lane whose label ends up in lane i + 1
+        order.insert(order.remove(at: from - 1), at: to - 1)
+        p.rows[r].labels = order.map { p.rows[r].labels[$0 - 1] }
+        let key = { (lane: Int) in FigureRole.laneLabel(row: r, lane: lane).sizeKey! }
+        var sizes = p.style.textSizes
+        for lane in 1...n { sizes[key(lane)] = nil }
+        for (i, old) in order.enumerated() { if let s = p.style.textSizes[key(old)] { sizes[key(i + 1)] = s } }
+        p.style.textSizes = sizes
+        return true
+    }
+
     // MARK: ladder ticks
 
     /// A tick at `y` (usually snapped to a band center). The first tick also fixes the ladder lane and side.
@@ -469,8 +575,9 @@ public enum GelOps {
     }
 
     /// Gives gel `strip` (nil = the one with the lanes) its own ladder, or has it carry on from the gel above again. When
-    /// that changes how the gels are grouped, the ladder's sizes are re-assigned top-down, as Assign top-down does (a guess,
-    /// marked auto), if the project has a ladder with a size list. `preset` supplies the list when the ladder has none yet.
+    /// that changes how the gels are grouped, that gel's sizes and those of the gels that carry its ladder on are re-assigned
+    /// top-down, as Assign top-down does (a guess, marked auto), if the project has a ladder with a size list. The other gels keep
+    /// theirs, bands left out by Find Bands included. `preset` supplies the list when the ladder has none yet.
     public static func setOwnLadder(_ p: inout GelProject, strip: Int?, _ own: Bool, preset: LadderPreset? = nil) {
         let groups = p.ladderGroups
         if let k = strip {
@@ -481,7 +588,7 @@ public enum GelOps {
         }
         guard p.ladderGroups != groups else { return }   // the top gel starts its group either way
         let sizes = ladderSizes(p, preset: preset)
-        if p.ladder != nil, !sizes.isEmpty { p.assignLadder(sizes: sizes) }
+        if p.ladder != nil, !sizes.isEmpty { p.assignLadder(sizes: sizes, from: p.position(of: strip)) }
     }
 
     /// Places the unit label ("kDa") on row `y` of gel `strip` (nil = the one with the lanes), or back to the automatic
@@ -499,12 +606,17 @@ public enum GelOps {
     /// Adopts a preset's size list and guesses sizes for the ticks top-down (marked auto).
     public static func applyPreset(_ p: inout GelProject, _ preset: LadderPreset) {
         if p.ladder == nil { p.ladder = Ladder() }
+        let another = p.ladder!.name.map { $0 != preset.displayName } ?? false
         p.ladder!.name = preset.displayName
         p.ladder!.unit = preset.unit
         let sys = preset.system(named: p.ladder!.system) ?? preset.systems.first
         let sizes = sys?.sizes ?? preset.sizes
         p.ladder!.sizes = sizes
         p.ladder!.system = sys?.name
+        // a tick a crop hides is not assigned, and the other ladder's size on it would come back as a checked one with a wider crop
+        for i in p.ladder!.bands.indices where another && !p.isInFigure(strip: p.ladder!.bands[i].strip, y: p.ladder!.bands[i].y) {
+            p.ladder!.bands[i].size = nil; p.ladder!.bands[i].auto = false
+        }
         p.assignLadder(sizes: sizes)
     }
 
@@ -553,10 +665,10 @@ public enum GelOps {
 
     /// Bands in one lane with apparent sizes from the ladder. On a tilted gel these are only as good as the tilt allows.
     public static func measureLane(_ p: GelProject, _ w: WorkingImage, lane: Int) -> [MeasuredBand] {
-        guard let info = p.mainLaneInfo(lane) else { return [] }
+        guard p.mainLaneInfo(lane) != nil else { return [] }
         let dark = w.darkness(bandsDark: p.display.bandsDark)
         let cal = p.ladder.flatMap(Calibration.init)
-        return Detect.bands(in: dark, center: info.x, width: info.width).map { b in
+        return (laneBands(p, strip: nil, lane: lane, dark: dark) ?? []).map { b in
             let s = cal?.size(atY: b.y)
             return MeasuredBand(y: b.y, fwhm: b.fwhm, prominence: b.prominence,
                                 apparentSize: s.map { ($0.size * 10).rounded() / 10 }, unit: p.ladder?.unit,

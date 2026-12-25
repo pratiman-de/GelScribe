@@ -33,10 +33,7 @@ public struct ExportInfo: Sendable {
             cropText = "full frame"
         }
         let c = (p.turn != 0 ? "turned \(p.turn * 90)°, " : "") + (p.flip.phrase.map { "\($0), " } ?? "") + cropText
-        let levels = scale.map { s -> String in
-            let r = p.display.range(in: s)
-            return "display range \(s.format(r.min))–\(s.format(r.max)) of \(s.format(s.maxValue))"
-        } ?? "levels \(p.display.black)–\(p.display.white)"
+        let levels = scale.map { rangeText(p.display, in: $0, color: colorGels[0] != nil) } ?? "levels \(p.display.black)–\(p.display.white)"
         var adjusted = "rotation \(p.rotateDeg)°, \(levels), gamma \(p.display.gamma)\(p.display.invert ? ", inverted" : "")"
         if p.strips.isEmpty, let stored = colorGels[0], stored != "8-bit RGB" { adjusted += ", converted to 8-bit RGB" }
         let names = p.exportFileNames
@@ -61,7 +58,10 @@ public struct ExportInfo: Sendable {
         var pieces = ""
         let mainSize = size   // the gel with the lanes' working size, when known (a strip's own size is called `size` below)
         if !p.strips.isEmpty {
-            pieces = " \(p.strips.count + 1) separately scanned gels, \(p.isSideBySide ? "left to right" : "top to bottom"), with a \(p.separatorColor.name) line between each:"
+            // channels of one scan were scanned together, and an overlay is a file GelScribe made: sentences below say so
+            let scans = p.scanGroups
+            let what = scans.isEmpty && !p.strips.contains { $0.overlay != nil } ? "separately scanned gels" : "gels"
+            pieces = " \(p.strips.count + 1) \(what), \(p.isSideBySide ? "left to right" : "top to bottom"), with a \(p.separatorColor.name) line between each:"
             // what converting into the output's storage did: 8-bit values times 257 for 16-bit
             let conversion = convertedTo.map { "converted to \($0)" + ($0.hasPrefix("16-bit") ? " (values times 257)" : "") }
             /// A colour gel that is 8-bit RGB already is not converted when the stack is 8-bit RGB.
@@ -113,8 +113,7 @@ public struct ExportInfo: Sendable {
                 }
                 if !keeps {   // brightness & contrast only reach the pixels of a gel that doesn't keep its original ones
                     if let sc = i < strips.count ? strips[i].scale : nil {
-                        let r = s.display.range(in: sc)
-                        parts.append("display range \(sc.format(r.min))–\(sc.format(r.max)) of \(sc.format(sc.maxValue))")
+                        parts.append(rangeText(s.display, in: sc, color: colorGels[k] != nil))
                     }
                     if s.display.gamma != 1 { parts.append("gamma \(s.display.gamma)") }
                     if s.display.invert { parts.append("inverted") }
@@ -125,10 +124,30 @@ public struct ExportInfo: Sendable {
                 pieces += " \(n + 1). " + (head.isEmpty ? "" : head + ", ") + "\(parts.joined(separator: ", "));"
             }
             pieces = String(pieces.dropLast()) + "."
+            for g in scans { pieces += " Gels \(GelProject.numberList(g.map { p.position(of: $0) + 1 })) are channels of one scan." }
+            // a gel GelScribe made from two scans says which they were and which colour each is
+            for k in p.stackOrder.compactMap({ $0 }) { if let line = p.overlaySentence(strip: k, fileNames: names) { pieces += " " + line } }
         }
         let warnings = changedImageWarnings(p, sourceSHA256: sourceSHA256, strips: strips.map(\.sha256), fileNames: names)
         return ExportInfo(title: p.title ?? (names ? p.image : "GelScribe figure"),
                           description: (warnings + ["GelScribe figure. \(pixels)\(ladder)\(hash)\(pieces)"]).joined(separator: "\n"))
+    }
+
+    /// "display range 5–503 of 65535" in the file's own values. A colour gel with ranges of its own for its channels
+    /// (`DisplaySettings.channels`) gives each channel's: "display range red 6–23424, green 4–369, blue 0–65535 of 65535".
+    public static func rangeText(_ d: DisplaySettings, in s: ValueScale, color: Bool) -> String {
+        let of = " of \(s.format(s.maxValue))"
+        guard color, !d.channels.isEmpty else {
+            let r = d.range(in: s)
+            return "display range \(s.format(r.min))–\(s.format(r.max))" + of
+        }
+        func one(_ name: String, _ l: ChannelLevels?) -> String {
+            var c = d
+            if let l { c.black = l.black; c.white = l.white }
+            let r = c.range(in: s)
+            return "\(name) \(s.format(r.min))–\(s.format(r.max))" + (l?.invert == true ? " inverted" : "")
+        }
+        return "display range " + [one("red", d.channels.red), one("green", d.channels.green), one("blue", d.channels.blue)].joined(separator: ", ") + of
     }
 
     /// The headline when some gels keep their original pixels and some don't (it stands in for the one that says what was done to
@@ -357,13 +376,34 @@ public enum FigureRenderer {
         return encode(img, as: type, dpi: nativeDPI(layout), info: info)
     }
 
+    /// A picture with see-through pixels blended on white, as the PNG and TIFF exports draw it; any other as it is.
+    static func onWhite(_ img: CGImage) -> CGImage {
+        let w = img.width, h = img.height, box = CGRect(x: 0, y: 0, width: w, height: h)
+        guard ![CGImageAlphaInfo.none, .noneSkipFirst, .noneSkipLast].contains(img.alphaInfo),
+              let alpha = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return img }
+        alpha.interpolationQuality = .none
+        alpha.draw(img, in: box)
+        guard let a = alpha.data, (0..<(w * h)).contains(where: { a.load(fromByteOffset: $0 * 4 + 3, as: UInt8.self) < 255 }),
+              let ctx = bitmapContext(width: w, height: h, like: img) else { return img }
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+        ctx.fill(box)
+        ctx.interpolationQuality = .none
+        ctx.draw(img, in: box)
+        return ctx.makeImage() ?? img
+    }
+
     // MARK: SVG
 
     /// Text stays text; the gel is embedded as a lossless PNG of exactly the pixels the figure uses.
     public static func svg(_ layout: FigureLayout, gel: CGImage?, info: ExportInfo) -> String {
         func n(_ v: Double) -> String { String(format: "%.3f", v) }
+        /// Characters XML 1.0 can't hold, even escaped, are dropped: one of them and no program opens the file.
+        func legal(_ u: Unicode.Scalar) -> Bool {
+            u.value >= 0x20 ? u.value != 0xFFFE && u.value != 0xFFFF : u == "\t" || u == "\n" || u == "\r"
+        }
         func esc(_ s: String) -> String {
-            s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+            String(String.UnicodeScalarView(s.unicodeScalars.filter(legal))).replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
                 .replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;")
         }
         var out = """
@@ -376,7 +416,7 @@ public enum FigureRenderer {
 
         """
         if let gel {
-            let png = encode(gel, as: .png, dpi: 72 / layout.ptPerPx, info: info).base64EncodedString()
+            let png = encode(onWhite(gel), as: .png, dpi: 72 / layout.ptPerPx, info: info).base64EncodedString()
             let r = layout.gelRect
             out += "<image x=\"\(n(r.minX))\" y=\"\(n(r.minY))\" width=\"\(n(r.width))\" height=\"\(n(r.height))\" " +
                 "preserveAspectRatio=\"none\" image-rendering=\"pixelated\" xlink:href=\"data:image/png;base64,\(png)\"/>\n"

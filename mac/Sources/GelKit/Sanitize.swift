@@ -22,11 +22,31 @@ enum Sane {
     }
 }
 
+extension String {
+    /// Without the control characters no figure can show and no XML or JSON5 file can hold (a null, say). Tabs, line feeds and
+    /// carriage returns stay; the other line breaks programs put in text (U+000B from Office, U+000C, U+0085, U+2028, U+2029) become
+    /// `lineBreak`.
+    public func withoutControls(lineBreak: String = "\n") -> String {
+        func isBreak(_ u: Unicode.Scalar) -> Bool { [0x0B, 0x0C, 0x85, 0x2028, 0x2029].contains(u.value) }
+        func isControl(_ u: Unicode.Scalar) -> Bool { (u.value < 0x20 && ![9, 10, 13].contains(u.value)) || (0x7F...0x9F).contains(u.value) }
+        guard unicodeScalars.contains(where: { isBreak($0) || isControl($0) }) else { return self }
+        var out = String.UnicodeScalarView()
+        for u in unicodeScalars { if isBreak(u) { out.append(contentsOf: lineBreak.unicodeScalars) } else if !isControl(u) { out.append(u) } }
+        return String(out)
+    }
+}
+
 extension DisplaySettings {
     mutating func sanitize() {
         black = Sane.clamp(black, -10, 10, or: 0)
         white = Sane.clamp(white, -10, 10, or: 1)
         gamma = Sane.clamp(gamma, 0.01, 100, or: 1)
+        // a channel's own range that isn't numbers is left out (the channel uses the shared one); other numbers clamp like those
+        func sane(_ l: ChannelLevels?) -> ChannelLevels? {
+            guard let l, l.black.isFinite, l.white.isFinite else { return nil }
+            return ChannelLevels(black: min(max(l.black, -10), 10), white: min(max(l.white, -10), 10), invert: l.invert)
+        }
+        channels = DisplayChannels(red: sane(channels.red), green: sane(channels.green), blue: sane(channels.blue))
     }
 }
 
@@ -42,6 +62,9 @@ extension Lanes {
 extension LabelRow {
     mutating func sanitize() {
         rotation = Self.clampedAngle(rotation)
+        name = name?.withoutControls()
+        labels = labels.map { $0.withoutControls() }
+        for i in groups.indices { groups[i].text = groups[i].text.withoutControls() }
         for i in groups.indices { groups[i].lanes = groups[i].lanes.map { min(max($0, 1), Sane.lanes) } }
     }
 }
@@ -53,6 +76,7 @@ extension LadderBand {
         if let k = strip, k < 1 || k > strips { return nil }
         var b = self
         if let s = size, !Sane.isSize(s) { b.size = nil; b.auto = false }
+        b.note = note?.withoutControls()
         return b
     }
 }
@@ -63,6 +87,8 @@ extension BandAnnotation {
         if let k = strip, k < 1 || k > strips { return nil }
         var a = self
         if let y2, !Sane.isCoordinate(y2) { a.y2 = nil }
+        a.text = text.withoutControls()
+        a.note = note?.withoutControls()
         return a
     }
 }
@@ -71,6 +97,9 @@ extension Ladder {
     /// `strips`: how many other gels the project has, for the marks that name one.
     mutating func sanitize(strips: Int) {
         lane = min(max(lane, 1), Sane.lanes)
+        name = name?.withoutControls(lineBreak: " ")
+        unit = unit.withoutControls()
+        system = system?.withoutControls(lineBreak: " ")
         if let s = sizes { sizes = s.filter(Sane.isSize) }
         bands = bands.compactMap { $0.sanitized(strips: strips) }
         if let y = unitY, !Sane.isCoordinate(y) { unitY = nil }
@@ -82,6 +111,7 @@ extension Ladder {
 extension FigureStyle {
     mutating func sanitize() {
         let d = FigureStyle()
+        font = font.withoutControls(lineBreak: " ")
         if font.isEmpty { font = d.font }
         size = Sane.clamp(size, 1, 200, or: d.size)
         titleSize = Sane.clamp(titleSize, 1, 200, or: d.titleSize)
@@ -203,6 +233,8 @@ extension GelProject {
         // a line thickness that isn't a number goes back to following the figure's lines, one outside 0.25 to 10 pt into that range
         separatorWidth = separatorWidth.flatMap { $0.isFinite ? min(max($0, Self.separatorWidths.lowerBound), Self.separatorWidths.upperBound) : nil }
         fillValue = Sane.clamp(fillValue, 0, 1, or: 0.9)
+        title = title?.withoutControls()
+        for i in measure.boxes.indices { measure.boxes[i].name = measure.boxes[i].name?.withoutControls(lineBreak: " ") }
         if let c = crop, !(Sane.isCoordinate(c.x0) && Sane.isCoordinate(c.y0) && Sane.isCoordinate(c.x1) && Sane.isCoordinate(c.y1)) {
             crop = nil
         }
@@ -281,6 +313,22 @@ extension GelOps {
         "A crop must be X0,Y0,X1,Y1 with X0 < X1 and Y0 < Y1, inside 0–\(width) across and 0–\(height) down."
     }
 
+    /// A crop someone asked for, against a gel of `width`×`height` (its image after its quarter turns): the part of it inside the image,
+    /// with a note when some of it lay outside. Wholly outside the image (or not numbers) there is no crop, and the note says why.
+    /// For the gel with the lanes and the others alike; it changes nothing itself.
+    public static func checkedCrop(_ r: PixelRect, width: Int, height: Int) -> (crop: PixelRect?, note: String?) {
+        guard [r.x0, r.y0, r.x1, r.y1].allSatisfy(\.isFinite), width > 0, height > 0 else { return (nil, cropMessage(width: width, height: height)) }
+        let w = Double(width), h = Double(height)
+        let a = PixelRect(x0: min(r.x0, r.x1), y0: min(r.y0, r.y1), x1: max(r.x0, r.x1), y1: max(r.y0, r.y1))
+        guard a.x0 < w, a.y0 < h, a.x1 > 0, a.y1 > 0 else {
+            return (nil, "That crop is outside the image, which is \(width)×\(height) px. " + cropMessage(width: width, height: height))
+        }
+        let inside = a.normalized(width: width, height: height)
+        guard a.x0 < 0 || a.y0 < 0 || a.x1 > w || a.y1 > h else { return (inside, nil) }
+        let f = { (v: Double) in FigureLayoutEngine.formatSize(v) }
+        return (inside, "Part of that crop was outside the image (\(width)×\(height) px), so it was cut to \(f(inside.x0)),\(f(inside.y0)),\(f(inside.x1)),\(f(inside.y1)).")
+    }
+
     /// Sets the crop of gel `k` (its number in `strips`): the columns and rows of it that go into the figure, clamped to the
     /// gel's image (`width`×`height`, after its quarter turns). Returns false, with the crop left as it was, when that leaves
     /// nothing (left must be less than right, top less than bottom) or a value isn't a number.
@@ -293,6 +341,7 @@ extension GelOps {
         guard l < r, t < b else { return false }
         p.strips[k - 1].left = l; p.strips[k - 1].right = r
         p.strips[k - 1].top = t; p.strips[k - 1].bottom = b
+        p.syncLaneCenters(imageWidth: width, imageHeight: height, gel: k)   // its own lanes (side by side): at the top of what shows
         return true
     }
 

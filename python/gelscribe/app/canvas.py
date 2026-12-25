@@ -1,5 +1,5 @@
 """The canvas: the figure exactly as it exports, with the guides for placing lanes, ticks and names on top. Crop and
-Straighten show the whole image instead, and so does the view of a stacked gel on its own (the switcher's Gel N)."""
+Straighten show the whole image instead. One gel on view by itself (the switcher's Gel N) is a small figure of its own."""
 from __future__ import annotations
 
 import math
@@ -14,8 +14,9 @@ from PySide6.QtWidgets import QWidget
 from ..core import ops
 from ..core import render
 from ..core.layout import FigureLayout
-from ..core.model import PixelRect, format_size, sround
+from ..core.model import PixelRect, Role, format_size, sround
 from . import theme
+from .measure_canvas import MeasureCanvas
 from .workspace import FULL_IMAGE_TOOLS, Workspace
 
 LANE = QColor(89, 204, 255)
@@ -25,10 +26,11 @@ GRAY = QColor(142, 142, 147)
 ACCENT = QColor(61, 123, 246)
 
 
-class Canvas(QWidget):
+class Canvas(MeasureCanvas, QWidget):
     tick_editor = Signal(int, QPoint)        # band index, where (global)
     name_editor = Signal(int, QPoint)
     text_editor = Signal(object, QPoint)     # Role
+    lane_editor = Signal(int, QPoint)        # the label of a lane that has none yet
     zoom_changed = Signal(int)
 
     def __init__(self, ws: Workspace):
@@ -38,6 +40,8 @@ class Canvas(QWidget):
         self.pan = QPointF(0, 0)
         self.drag = None
         self.press = None
+        self.gel_press: Optional[QPointF] = None   # where a gel was pressed, until it has moved far enough to be a drag
+        self.view_before = (None, QPointF(0, 0))   # the zoom and pan when the mouse went down, for cancel_drag
         self.hover: Optional[QPointF] = None
         self.space_down = False
         self.setMouseTracking(True)
@@ -57,11 +61,8 @@ class Canvas(QWidget):
 
     @property
     def full_view(self) -> bool:
-        """Whether the canvas shows the chosen gel whole, in its own pixels: to crop or straighten it, or a stacked gel on its
-        own (the gel with the lanes on its own is a figure, like a single gel's)."""
-        return self.ws.tool in FULL_IMAGE_TOOLS or self.ws.views_other_gel
-
-    crop_mode = full_view
+        """Whether the canvas shows the chosen gel whole, in its own pixels: to crop or straighten it."""
+        return self.ws.tool in FULL_IMAGE_TOOLS
 
     def available(self) -> QRectF:
         return QRectF(self.rect()).adjusted(28, 28, -28, -28)
@@ -122,6 +123,19 @@ class Canvas(QWidget):
     def zoom_percent(self) -> int:
         return int(round(self.scale() * 100))
 
+    def reveal(self, r: QRectF):
+        """Moves the view just enough to have r (view points) in it. What can be seen already stays where it is."""
+        a, sight = self.available(), QRectF(self.rect())
+
+        def by(r0, r1, s0, s1, a0, a1):
+            return a0 - r0 if r0 < s0 else a1 - r1 if r1 > s1 else 0.0
+        dx = by(r.left(), r.right(), sight.left(), sight.right(), a.left(), a.right())
+        dy = by(r.top(), r.bottom(), sight.top(), sight.bottom(), a.top(), a.bottom())
+        if dx or dy:
+            now = self.clamped(self.pan, self.scale())
+            self.pan = self.clamped(QPointF(now.x() + dx, now.y() + dy), self.scale())
+            self.update()
+
     def fit(self):
         self.zoom = None
         self.pan = QPointF(0, 0)
@@ -165,10 +179,8 @@ class Canvas(QWidget):
             self._draw_full(p)
             if ws.tool == "straighten":
                 self._draw_straighten(p)
-            elif ws.tool == "crop":
-                self._draw_crop(p)
             else:
-                self._draw_gel_view(p)
+                self._draw_crop(p)
             return
         l = ws.shown_layout
         page = self.rect_view(0, 0, l.size[0], l.size[1])
@@ -186,6 +198,8 @@ class Canvas(QWidget):
         p.restore()
         if ws.show_guides:
             self._draw_guides(p, l)
+            if ws.tool == "measure":
+                self._draw_boxes(p)
 
     def _draw_gel(self, p: QPainter, l: FigureLayout, smooth: bool):
         """The gel of the figure, painted from each gel's own cached picture, placed as the stack places it (cut to its
@@ -266,23 +280,18 @@ class Canvas(QWidget):
             p.drawImage(r, img)
         p.restore()
 
-    def _lane_lines(self, p: QPainter, dashed: bool):
-        """Where the lanes are in the chosen stacked gel: the lane dividers through its alignment, straight down from the top
-        of the lanes gel's crop, which is where its lanes were lined up."""
+    def _lane_lines(self, p: QPainter):
+        """The dividers faintly over the whole gel, to crop around the lanes: a stacked gel's straight down where its lanes were
+        lined up, side by side each gel's own."""
         ws = self.ws
         k = ws.active_strip
+        h = ws.active_size[1]
         q = ws.shown_stack.piece(k) if (k is not None and ws.shown_stack) else None
-        w, h = ws.active_size
-        if ws.project.is_side_by_side:   # this gel's own lanes, in its own pixels
-            for d in ws.project.lanes_of(k).dividers:
-                self._line(p, self.to_view(d.x_top, 0), self.to_view(d.x_bottom, h), QColor(89, 204, 255, 160 if dashed else 115), 1, dash=dashed)
-            return
-        for d in ws.project.lanes.dividers:
-            if q is not None:
-                x = q.scale * d.x_at(ws.crop.y0, float(ws.image_h)) + q.shift
-                self._line(p, self.to_view(x, 0), self.to_view(x, h), QColor(89, 204, 255, 160 if dashed else 115), 1, dash=dashed)
-            else:   # faintly, to crop around the lanes
-                self._line(p, self.to_view(d.x_top, 0), self.to_view(d.x_bottom, ws.image_h), QColor(89, 204, 255, 115), 1)
+        for d in ws.project.lanes_of(k).dividers if ws.project.is_side_by_side else ws.project.lanes.dividers:
+            a, b = d.x_top, d.x_bottom
+            if q is not None and not ws.project.is_side_by_side:
+                a = b = q.scale * d.x_at(ws.crop.y0, float(ws.image_h)) + q.shift
+            self._line(p, self.to_view(a, 0), self.to_view(b, h), QColor(89, 204, 255, 115), 1)
 
     def _draw_crop(self, p: QPainter):
         ws = self.ws
@@ -296,7 +305,7 @@ class Canvas(QWidget):
         path.addRect(full)
         path.addRect(cr)
         p.fillPath(path, QColor(0, 0, 0, 140))
-        self._lane_lines(p, dashed=False)
+        self._lane_lines(p)
         p.setPen(QPen(QColor(255, 255, 255), 1.5))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRect(cr)
@@ -310,145 +319,35 @@ class Canvas(QWidget):
         for mid in [QPointF(cr.center().x(), cr.top()), QPointF(cr.center().x(), cr.bottom()),
                     QPointF(cr.left(), cr.center().y()), QPointF(cr.right(), cr.center().y())]:
             self._handle(p, mid, QColor(255, 255, 255))
-        gel = f"{ws.gel_name(k)}: " if k is not None else ""
+        gel = f"{ws.gel_name(k)} · " if k is not None else ""
         self._badge(p, f"{gel}{int(c.width)} × {int(c.height)} px", QPointF(cr.center().x(), cr.bottom() + 18),
                     QColor(46, 46, 50, 240), QColor(255, 255, 255))
-
-    # a stacked gel on its own: its whole image, what goes into the figure outlined, its lanes, ticks and names
-
-    def _lane_span(self, k: int) -> tuple[float, float]:
-        """The ladder lane's columns in gel k's own pixels: the lane geometry through the alignment."""
-        ws = self.ws
-        if ws.project.is_side_by_side:   # its own lanes, in its own pixels
-            used = ws.active_strip_rect or ws.crop
-            ll = ws.project.ladder_lane_x(k, ws.project.ladder.lane if ws.project.ladder else 1)
-            if ll is None:
-                return used.x0, used.x0 + used.width * 0.12
-            half = ll[1] / 0.85 / 2
-            return ll[0] - half, ll[0] + half
-        q = ws.shown_stack.piece(k) if ws.shown_stack else None
-        lad, g = ws.project.ladder, ws.geometry
-        if q is None or lad is None or g is None or not 1 <= lad.lane <= g.count:
-            return 0.0, ws.active_size[0] * 0.12
-        ry = ws.crop.y0
-        a = q.scale * g.x(g.boundaries[lad.lane - 1], ry) + q.shift
-        b = q.scale * g.x(g.boundaries[lad.lane], ry) + q.shift
-        return min(a, b), max(a, b)
-
-    def _draw_gel_view(self, p: QPainter):
-        ws = self.ws
-        k = ws.active_strip
-        pr = ws.project
-        w, h = ws.active_size
-        c = ws.active_strip_rect
-        if c is not None:   # outside the rows and columns that go into the figure, dimmed
-            path = QPainterPath()
-            path.setFillRule(Qt.FillRule.OddEvenFill)
-            path.addRect(self.rect_view(0, 0, w, h))
-            path.addRect(self.rect_view(c.x0, c.y0, c.width, c.height))
-            p.fillPath(path, QColor(0, 0, 0, 110))
-            p.setPen(QPen(QColor(255, 255, 255, 220), 1.5))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRect(self.rect_view(c.x0, c.y0, c.width, c.height))
-        if pr.is_side_by_side:   # this gel's own lanes, in its own pixels (the Lane tool edits them)
-            self._draw_gel_lanes(p)
-        else:
-            self._lane_lines(p, dashed=True)
-        sel, tool = ws.selection, ws.tool
-        lad = pr.ladder
-        if lad is not None:
-            x0, x1 = self._lane_span(k)
-            vx0, vx1 = self.to_view(x0, 0).x(), self.to_view(x1, 0).x()
-            for i, b in enumerate(lad.bands):
-                if b.strip != k:
-                    continue
-                y = self.to_view(0, b.y).y()
-                s_ = sel == ("tick", i)
-                col = GRAY if (b.ignore or b.size is None) else TICK
-                self._line(p, QPointF(vx0, y), QPointF(vx1, y), QColor(0, 0, 0, 90), 4 if s_ else 3)
-                self._line(p, QPointF(vx0, y), QPointF(vx1, y), col, 2 if s_ else 1.25, dash=b.size is None)
-                if b.ignore:
-                    self._badge(p, "skip", QPointF(vx1 + 16, y), GRAY, QColor(0, 0, 0))
-                elif b.auto and b.size is not None:
-                    self._badge(p, format_size(b.size) + "?", QPointF(vx1 + 16, y), QColor(0, 0, 0, 0), TICK, outline=TICK)
-                else:
-                    self._badge(p, format_size(b.size) if b.size is not None else "–", QPointF(vx1 + 14, y),
-                                GRAY if b.size is None else TICK, QColor(0, 0, 0))
-        full = self.rect_view(0, 0, w, h)
-        for i, a in enumerate(pr.annotations):
-            if a.strip != k:
-                continue
-            y = self.to_view(0, a.y).y()
-            s_ = sel == ("name", i)
-            col = QColor(NAME)
-            col.setAlphaF(1 if s_ else 0.85)
-            self._line(p, QPointF(full.left(), y), QPointF(full.right(), y), QColor(255, 102, 140, 90), 1, dash=True)
-            right = a.side == "right"
-            ex, d = (full.right() - 3, -1) if right else (full.left() + 3, 1)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(col)
-            p.drawPolygon(QPolygonF([QPointF(ex, y), QPointF(ex + d * 11, y - 5), QPointF(ex + d * 11, y + 5)]))
-            self._badge(p, (a.text.split("\n")[0] or "name")[:24], QPointF(ex + d * (18 + 3 * min(len(a.text), 24)), y),
-                        col, QColor(0, 0, 0))
-        # previews under the cursor: where a tick or name would go
-        hv = self.hover
-        if hv is None or self.drag is not None or tool not in ("ladder", "names") or not full.adjusted(-1, -1, 1, 1).contains(hv):
-            return
-        gx, gy = self.to_model(hv)
-        free = bool(self._modifiers() & Qt.KeyboardModifier.AltModifier)
-        y = ws.snap_in_gel(k, gx, gy, free)
-        vy = self.to_view(0, y).y()
-        if tool == "ladder":
-            x0, x1 = self._lane_span(k)
-            self._line(p, QPointF(self.to_view(x0, 0).x(), vy), QPointF(self.to_view(x1, 0).x(), vy), QColor(255, 209, 26, 191), 1.25, dash=True)
-        else:
-            self._line(p, QPointF(full.left(), vy), QPointF(full.right(), vy), QColor(255, 102, 140, 140), 1, dash=True)
-
-    def _draw_gel_lanes(self, p: QPainter):
-        """Side by side, on a gel's own view: its dividers, and the lane numbers across all the gels."""
-        ws = self.ws
-        k = ws.active_strip
-        w, h = ws.active_size
-        used = ws.active_strip_rect or ws.crop
-        rows = ws.lane_rows
-        editing = ws.tool == "lanes"
-        p.save()
-        p.setClipRect(self.rect_view(0, 0, w, h))
-        for i, d in enumerate(ws.lane_set.dividers):
-            sel = ws.selection == ("divider", i)
-            faded = not (editing or sel)
-            a, b = self.to_view(d.x_top, 0), self.to_view(d.x_bottom, h)
-            c = QColor(LANE)
-            c.setAlphaF(0.5 if faded else 0.95)
-            self._line(p, a, b, QColor(0, 0, 0, 51 if faded else 90), 4 if sel else 3)
-            self._line(p, a, b, c, 2 if sel else 1.25)
-            if editing or sel:
-                dy = min(max(d.dot_y, used.y0), used.y1)
-                self._circle(p, self.to_view(d.x_at(dy, float(h)), dy), 6 if sel else 5, c, QColor(255, 255, 255), 1.5)
-                self._handle(p, self.to_view(d.x_at(rows[0], float(h)), rows[0]), c)
-                self._handle(p, self.to_view(d.x_at(rows[1], float(h)), rows[1]), c)
-        g = ws.geometry
-        if editing and g is not None and g.count > 0:
-            first = ws.project.lane_numbers(k).start
-            top = self.rect_view(0, 0, w, h).top()
-            for n in range(1, g.count + 1):
-                self._badge(p, str(first + n - 1), QPointF(self.to_view(g.center(n, used.y0), 0).x(), top + 14), LANE, QColor(0, 0, 0))
-        p.restore()
 
     def _draw_side_dividers(self, p: QPainter, l: FigureLayout, stack, gel: QRectF):
         """Side by side: every gel's own dividers where that gel sits in the figure, and the lane numbers the labels use
         (numbered from the left across all the gels)."""
-        pr = self.ws.project
+        ws = self.ws
+        pr = ws.project
+        editing = ws.tool == "lanes"
         for q in stack.pieces:
             lanes = pr.lanes_of(q.strip)
             h = float(q.height)
-            for d in lanes.dividers:
-                top = self.px_view(q.to_figure(d.x_at(q.source_top, h), 0)[0], q.top)
-                bot = self.px_view(q.to_figure(d.x_at(q.source_bottom, h), 0)[0], q.bottom)
-                self._line(p, top, bot, QColor(0, 0, 0, 38), 3)
+            kept = PixelRect(q.source_left, q.source_top, q.source_right, q.source_bottom)
+            for i, d in enumerate(lanes.dividers):
+                if not self.shows_divider(d, kept, h):
+                    continue
+                top = self.px_view(*q.to_figure(d.x_at(q.source_top, h), q.source_top))
+                bot = self.px_view(*q.to_figure(d.x_at(q.source_bottom, h), q.source_bottom))
+                s = q.strip == ws.lane_gel and ws.selection == ("divider", i)
                 c = QColor(LANE)
-                c.setAlphaF(0.6)
-                self._line(p, top, bot, c, 1.25)
+                c.setAlphaF(0.95 if editing or s else 0.6)
+                self._line(p, top, bot, QColor(0, 0, 0, 90 if editing else 38), 4 if s else 3)
+                self._line(p, top, bot, c, 2 if s else 1.25)
+                if editing or s:   # as on a single gel: the dot to move it, the ends to tilt it
+                    dy = min(max(d.dot_y, q.source_top), q.source_bottom)
+                    self._circle(p, self.px_view(*q.to_figure(d.x_at(dy, h), dy)), 6 if s else 5, c, QColor(255, 255, 255), 1.5)
+                    self._handle(p, top, c)
+                    self._handle(p, bot, c)
             first = pr.lane_numbers(q.strip).start
             for i, c in enumerate(lanes.centers):
                 if q.source_left <= c <= q.source_right:
@@ -457,49 +356,24 @@ class Canvas(QWidget):
                     col.setAlphaF(0.85)
                     self._badge(p, str(first + i), QPointF(at.x(), gel.top() + 14), col, QColor(0, 0, 0))
 
-    def side_tick_columns(self, b, lad, fy: float) -> Optional[tuple[float, float]]:
-        """Side by side: the columns a tick of its gel is drawn across, in view points (its ladder lane in the figure)."""
+    def side_tick_columns(self, strip: Optional[int], fy: float) -> Optional[tuple[float, float]]:
+        """Side by side: the columns a tick of gel strip is drawn across, in view points (its ladder lane in the figure)."""
         ws = self.ws
-        q = ws.shown_stack.piece(b.strip) if ws.shown_stack else None
+        q = ws.shown_stack.piece(strip) if ws.shown_stack else None
         if q is None:
             return None
         a, z = q.left, q.left + (q.right - q.left) * 0.12
-        ll = ws.project.ladder_lane_x(b.strip, lad.lane)
+        ll = ws.project.ladder_lane_x(strip, ws.project.ladder.lane if ws.project.ladder else 1)
         if ll is not None:
             half = ll[1] / 0.85 / 2
             a, z = q.to_figure(ll[0] - half, 0)[0], q.to_figure(ll[0] + half, 0)[0]
         return self.px_view(a, fy).x(), self.px_view(z, fy).x()
 
-    def hit_tick_gel(self, pt: QPointF) -> Optional[int]:
-        """The tick of the gel on view that view point pt is on (the ladder lane, a little wider)."""
-        ws = self.ws
-        lad, k = ws.project.ladder, ws.active_strip
-        if lad is None or k is None:
-            return None
-        x0, x1 = self._lane_span(k)
-        vx0, vx1 = self.to_view(x0, 0).x(), self.to_view(x1, 0).x()
-        best = None
-        for i, b in enumerate(lad.bands):
-            d = abs(pt.y() - self.to_view(0, b.y).y())
-            if b.strip == k and d < 6 and vx0 - 30 <= pt.x() <= vx1 + 60 and (best is None or d < best[1]):
-                best = (i, d)
-        return best[0] if best else None
-
-    def hit_name_gel(self, pt: QPointF) -> Optional[int]:
-        """The band name of the gel on view that view point pt is on: at the side of the gel it was put on."""
-        ws = self.ws
-        k = ws.active_strip
-        full = self.rect_view(0, 0, *ws.active_size)
-        best = None
-        for i, a in enumerate(ws.project.annotations):
-            if a.strip != k:
-                continue
-            near = (full.right() - 150 < pt.x() <= full.right() + 20) if a.side == "right" else \
-                (full.left() - 20 <= pt.x() < full.left() + 150)
-            d = abs(pt.y() - self.to_view(0, a.y).y())
-            if near and d < 8 and (best is None or d < best[1]):
-                best = (i, d)
-        return best[0] if best else None
+    @staticmethod
+    def shows_divider(d, kept: PixelRect, height: float) -> bool:
+        """Whether any of divider d lies in the part of its gel the figure keeps. One cropped away would stand in the blank margin."""
+        a, b = d.x_at(kept.y0, height), d.x_at(kept.y1, height)
+        return max(a, b) >= kept.x0 and min(a, b) <= kept.x1
 
     def _draw_straighten(self, p: QPainter):
         ws = self.ws
@@ -529,7 +403,7 @@ class Canvas(QWidget):
         else:
             a = 0 if ws.active_strict else ws.active_rotation
             gel = f"{ws.active_name} · " if ws.project.strips else ""
-            self._badge(p, gel + f"Rotation {a:.2f}°" + (" · Strict on" if ws.active_strict else ""),
+            self._badge(p, gel + f"Rotation {a:.2f}°" + (" · keeps original pixels" if ws.active_strict else ""),
                         QPointF(r.center().x(), r.bottom() + 18), QColor(46, 46, 50, 240), QColor(255, 255, 255))
 
     def _draw_guides(self, p: QPainter, l: FigureLayout):
@@ -545,27 +419,27 @@ class Canvas(QWidget):
         if stack is not None and stack.has_strips:
             q = stack.piece(ws.active_strip)
             if q is not None:
-                a, b = self.px_view(0, q.top).y(), self.px_view(0, q.bottom).y()
-                p.setPen(QPen(ACCENT, 2))
+                p.setPen(QPen(ACCENT, 2))   # what it keeps of the figure
                 p.setBrush(Qt.BrushStyle.NoBrush)
-                if stack.side_by_side:   # what it keeps of the figure
-                    l0, r0 = self.px_view(q.left, 0).x(), self.px_view(q.right, 0).x()
-                    p.drawRoundedRect(QRectF(l0 - 3, a - 3, r0 - l0 + 6, b - a + 6), 3, 3)
-                else:
-                    p.drawRoundedRect(QRectF(gel.left() - 3, a - 3, gel.width() + 6, b - a + 6), 3, 3)
+                p.drawRoundedRect(QRectF(self.px_view(q.left, q.top), self.px_view(q.right, q.bottom)).adjusted(-3, -3, 3, 3), 3, 3)
         # lane dividers: in the gel with the lanes as placed; through the other gels straight down from the top of
         # the crop, where their lanes were lined up
         if stack is not None and stack.side_by_side:
             self._draw_side_dividers(p, l, stack, gel)
+        # a stacked gel on its own: only its dashed lines (the dividers are set on the gel with the lanes)
+        lanes_gel = stack is None or stack.piece(None) is not None
         for i, d in enumerate([] if (stack is not None and stack.side_by_side) else pr.lanes.dividers):
+            if not self.shows_divider(d, crop, H):
+                continue
             top = self.px_view(d.x_at(crop.y0, H), crop.y0)
             bot = self.px_view(d.x_at(crop.y1, H), crop.y1)
             s = sel == ("divider", i)
             faded = not (tool in ("lanes", "select") or s)
             c = QColor(LANE)
             c.setAlphaF(0.35 if faded else 0.95)
-            self._line(p, top, bot, QColor(0, 0, 0, 38 if faded else 90), 4 if s else 3)
-            self._line(p, top, bot, c, 2 if s else 1.25)
+            if lanes_gel:
+                self._line(p, top, bot, QColor(0, 0, 0, 38 if faded else 90), 4 if s else 3)
+                self._line(p, top, bot, c, 2 if s else 1.25)
             for q in (stack.pieces if stack is not None else []):
                 if q.strip is None:
                     continue
@@ -575,6 +449,8 @@ class Canvas(QWidget):
                 c2 = QColor(LANE)
                 c2.setAlphaF(0.3 if faded else 0.75)
                 self._line(p, a, b, c2, 1, dash=True)
+            if not lanes_gel:
+                continue
             dy = min(max(d.dot_y, crop.y0), crop.y1)
             self._circle(p, self.px_view(d.x_at(dy, H), dy), 6 if s else 5, c, QColor(255, 255, 255, 100 if faded else 255), 1.5)
             if not faded:
@@ -584,6 +460,8 @@ class Canvas(QWidget):
         if tool == "lanes" and g and g.count > 0 and not (stack is not None and stack.side_by_side):
             first = pr.lane_numbers(None).start   # the gel with the lanes on its own, side by side: numbered across all the gels
             for n in range(1, g.count + 1):
+                if not crop.x0 <= g.center(n, crop.y0) <= crop.x1:
+                    continue
                 c = self.px_view(g.center(n, crop.y0), crop.y0)
                 self._badge(p, str(first + n - 1), QPointF(c.x(), gel.top() + 14), LANE, QColor(0, 0, 0))
         # ladder ticks
@@ -597,7 +475,7 @@ class Canvas(QWidget):
                 y = self.px_view(0, fy).y()
                 x0, x1 = gel.left(), gel.left() + gel.width() * 0.12
                 if stack is not None and stack.side_by_side:
-                    cols = self.side_tick_columns(b, lad, fy)
+                    cols = self.side_tick_columns(b.strip, fy)
                     if cols is not None:
                         x0, x1 = cols
                 elif g and 1 <= lad.lane <= g.count:
@@ -626,14 +504,11 @@ class Canvas(QWidget):
                         p.drawRoundedRect(self._text_view(t), 3, 3)
         # band names
         if tool in ("names", "select"):
-            for i, a in enumerate(pr.annotations):
-                fy = stack.name_y(a.strip, a.y) if stack is not None else a.y
-                if fy is None:
+            for i in range(len(pr.annotations)):
+                r = self.name_outline(i)
+                if r is None:
                     continue
-                y = self.px_view(0, fy).y()
-                x = gel.right() if a.side == "right" else gel.left()
                 s = sel == ("name", i)
-                r = QRectF(x - 4 if a.side == "right" else x - 60, y - 7, 64, 14)
                 c = QColor(NAME)
                 c.setAlphaF(1 if s else 0.8)
                 p.setPen(QPen(c, 2 if s else 1.25))
@@ -655,7 +530,7 @@ class Canvas(QWidget):
         px = self.view_px(h)
         free = bool(self._modifiers() & Qt.KeyboardModifier.AltModifier)
         if tool == "lanes":
-            if self.hit_divider(h) is None:
+            if self.hit_divider(h) is None and self.hit_side_divider(h) is None:
                 self._line(p, QPointF(h.x(), gel.top()), QPointF(h.x(), gel.bottom()), QColor(89, 204, 255, 153), 1, dash=True)
                 self._circle(p, h, 4, QColor(89, 204, 255, 153), QColor(255, 255, 255, 178), 1)
         elif tool == "ladder":
@@ -665,8 +540,11 @@ class Canvas(QWidget):
             vy = self.px_view(0, fy).y()
             ry = y if strip is None else crop.y0
             x0, x1 = h.x() - 40, h.x() + 40
-            lane = g.lane_at(px[0], ry) if (g and not (stack is not None and stack.side_by_side)) else None
-            if lane:
+            side = stack is not None and stack.side_by_side
+            lane = g.lane_at(px[0], ry) if (g and not side) else None
+            if side:   # where the tick will be: the ladder lane of the gel under the pointer
+                x0, x1 = self.side_tick_columns(strip, fy) or (x0, x1)
+            elif lane:
                 x0 = self.px_view(g.x(g.boundaries[lane - 1], ry), fy).x()
                 x1 = self.px_view(g.x(g.boundaries[lane], ry), fy).x()
             self._line(p, QPointF(x0, vy), QPointF(x1, vy), QColor(255, 209, 26, 191), 1.25, dash=True)
@@ -684,6 +562,23 @@ class Canvas(QWidget):
             p.setBrush(QColor(255, 102, 140, 204))
             p.drawPolygon(QPolygonF([QPointF(ex + d * 3, vy), QPointF(ex + d * 13, vy - 5), QPointF(ex + d * 13, vy + 5)]))
             self._line(p, QPointF(gel.left(), vy), QPointF(gel.right(), vy), QColor(255, 102, 140, 90), 1, dash=True)
+
+    def name_outline(self, i: int) -> Optional[QRectF]:
+        """The outline of band name i, in view points: around the name as the figure draws it, or a small mark at its row while it has
+        no text. None when it isn't in the figure."""
+        ws = self.ws
+        l, stack = ws.shown_layout, ws.shown_stack
+        if l is None or not 0 <= i < len(ws.project.annotations):
+            return None
+        a = ws.project.annotations[i]
+        fy = stack.name_y(a.strip, a.y) if stack is not None else a.y
+        if fy is None:
+            return None
+        t = next((t for t in l.texts if t.role == Role("annotation", i)), None)
+        if t is not None:
+            return self._text_view(t)
+        gel, y = self.gel_view(), self.px_view(0, fy).y()
+        return QRectF(gel.right() - 4 if a.side == "right" else gel.left() - 20, y - 7, 24, 14)
 
     # helpers
     def _text_view(self, t) -> QRectF:
@@ -733,10 +628,6 @@ class Canvas(QWidget):
         lad = ws.project.ladder
         b = lad.bands[i]
         inward = lad.side != "right"   # a left ladder opens to the right
-        if ws.views_other_gel and b.strip == ws.active_strip:   # a stacked gel on its own: beside its ladder lane
-            x0, x1 = self._lane_span(b.strip)
-            x = self.to_view(x1 if inward else x0, 0).x() + (34 if inward else -34)
-            return self.mapToGlobal(QPoint(round(x), round(self.to_view(0, b.y).y()))), inward
         gel = self.gel_view()
         x = gel.left() + gel.width() * 0.12 if inward else gel.right() - gel.width() * 0.12
         g = ws.geometry
@@ -744,7 +635,7 @@ class Canvas(QWidget):
         fy = b.y if fy is None else fy
         ry = b.y if b.strip is None else ws.crop.y0
         if ws.shown_stack is not None and ws.shown_stack.side_by_side:
-            cols = self.side_tick_columns(b, lad, fy)
+            cols = self.side_tick_columns(b.strip, fy)
             if cols is not None:
                 x = cols[1] if inward else cols[0]
         elif g and 1 <= lad.lane <= g.count:
@@ -760,10 +651,14 @@ class Canvas(QWidget):
         if ws.shown_layout is None:
             return None
         if ws.shown_stack is not None and ws.shown_stack.side_by_side:
-            return None   # side by side the dividers are edited in each gel's own view
+            return None   # each gel's own dividers: hit_side_divider
+        if ws.shown_stack is not None and ws.shown_stack.piece(None) is None:
+            return None   # another gel on its own: the dividers are the lanes gel's
         crop, H = ws.crop, float(ws.image_h)
         best = None
         for i, d in enumerate(ws.project.lanes.dividers):
+            if not self.shows_divider(d, crop, H):
+                continue
             top = self.px_view(d.x_at(crop.y0, H), crop.y0)
             bot = self.px_view(d.x_at(crop.y1, H), crop.y1)
             dy = min(max(d.dot_y, crop.y0), crop.y1)
@@ -777,25 +672,41 @@ class Canvas(QWidget):
                 best = (i, "move", dist + 2)
         return (best[0], best[1]) if best else None
 
-    def hit_strip_divider(self, pt: QPointF):
-        """A divider of the gel on view, side by side: its dot or an end (at the rows the figure keeps), or anywhere along it."""
+    def _on_another_gel(self, pt: QPointF, strip: Optional[int]) -> bool:
+        """Side by side, the gels share their rows: a press on one gel never means a mark of another at the same height."""
+        stack = self.ws.shown_stack
+        if stack is None or not stack.side_by_side:
+            return False
+        x = self.view_px(pt)[0]
+        return any(q.strip != strip and q.contains_x(x) for q in stack.pieces)
+
+    def hit_side_divider(self, pt: QPointF):
+        """Side by side, in the figure: (gel, index, part) of the divider of any gel nearest the point (its line, ends or dot)."""
         ws = self.ws
-        rows = ws.lane_rows
-        H = float(ws.lane_gel_size[1])
+        stack = ws.shown_stack
+        if ws.shown_layout is None or stack is None or not stack.side_by_side:
+            return None
         best = None
-        for i, d in enumerate(ws.lane_set.dividers):
-            top = self.to_view(d.x_at(rows[0], H), rows[0])
-            bot = self.to_view(d.x_at(rows[1], H), rows[1])
-            dy = min(max(d.dot_y, rows[0]), rows[1])
-            dot = self.to_view(d.x_at(dy, H), dy)
-            for q, part in ((top, "top"), (bot, "bottom"), (dot, "move")):
-                dist = math.hypot(q.x() - pt.x(), q.y() - pt.y())
-                if dist < 8 and (best is None or dist < best[2]):
-                    best = (i, part, dist)
-            dist = _seg_dist(pt, self.to_view(d.x_top, 0), self.to_view(d.x_bottom, H))
-            if dist < 5 and (best is None or dist + 2 < best[2]):
-                best = (i, "move", dist + 2)
-        return (best[0], best[1]) if best else None
+        for q in stack.pieces:
+            if self._on_another_gel(pt, q.strip):
+                continue
+            h = float(q.height)
+            y0, y1 = q.source_top, q.source_bottom
+            for i, d in enumerate(ws.project.lanes_of(q.strip).dividers):
+                if not self.shows_divider(d, PixelRect(q.source_left, y0, q.source_right, y1), h):
+                    continue
+                top = self.px_view(*q.to_figure(d.x_at(y0, h), y0))
+                bot = self.px_view(*q.to_figure(d.x_at(y1, h), y1))
+                dy = min(max(d.dot_y, y0), y1)
+                dot = self.px_view(*q.to_figure(d.x_at(dy, h), dy))
+                for v, part in ((top, "top"), (bot, "bottom"), (dot, "move")):
+                    dist = math.hypot(v.x() - pt.x(), v.y() - pt.y())
+                    if dist < 8 and (best is None or dist < best[3]):
+                        best = (q.strip, i, part, dist)
+                dist = _seg_dist(pt, top, bot)
+                if dist < 5 and (best is None or dist + 2 < best[3]):
+                    best = (q.strip, i, "move", dist + 2)
+        return best[:3] if best else None
 
     def hit_tick(self, pt: QPointF) -> Optional[int]:
         ws = self.ws
@@ -809,15 +720,19 @@ class Canvas(QWidget):
         best = None
         for i, b in enumerate(lad.bands):
             fy = stack.figure_y(b.strip, b.y) if stack is not None else (b.y if crop.y0 <= b.y <= crop.y1 else None)
-            if fy is None:
+            if fy is None or self._on_another_gel(pt, b.strip):
                 continue
             ry = b.y if b.strip is None else crop.y0
             y = self.px_view(0, fy).y()
             x0, x1 = gel.left() - 50, gel.left() + gel.width() * 0.15
             if stack is not None and stack.side_by_side:
-                cols = self.side_tick_columns(b, lad, fy)
-                if cols is not None:
-                    x0, x1 = min(gel.left() - 50, cols[0] - 6), cols[1] + 30
+                cols = self.side_tick_columns(b.strip, fy)
+                q = stack.piece(b.strip)
+                if cols is not None and q is not None:
+                    # from its own gel's edge to past its size badge; the column of sizes left of the figure is one gel's only
+                    labels = lad.side != "right" and ws.project.is_ladder_label_gel(b.strip, [r.strip for r in stack.pieces])
+                    x0 = gel.left() - 50 if labels else min(self.px_view(q.left, fy).x(), cols[0] - 6)
+                    x1 = cols[1] + 30
             elif g and 1 <= lad.lane <= g.count:
                 x0 = min(gel.left() - 50, self.px_view(g.x(g.boundaries[lad.lane - 1], ry), fy).x())
                 x1 = self.px_view(g.x(g.boundaries[lad.lane], ry), fy).x() + 30
@@ -836,7 +751,7 @@ class Canvas(QWidget):
         best = None
         for i, a in enumerate(self.ws.project.annotations):
             fy = stack.name_y(a.strip, a.y) if stack is not None else a.y
-            if fy is None:
+            if fy is None or self._on_another_gel(pt, a.strip):
                 continue
             y = self.px_view(0, fy).y()
             in_x = (gel.right() - 16 < pt.x() < gel.right() + 140) if a.side == "right" else \
@@ -863,8 +778,11 @@ class Canvas(QWidget):
 
     def mousePressEvent(self, e: QMouseEvent):
         self.setFocus()
-        self.press = None
+        self.press = self.gel_press = None
         ws = self.ws
+        if ws.typing_quick:   # typing in Quick labels: a step of its own, so giving up the drag can't take it back
+            ws.finish_quick_labels(normalize=False)
+        self.view_before = (self.zoom, QPointF(self.pan))
         if ws.working is None or ws.shown_layout is None or e.button() != Qt.MouseButton.LeftButton:
             return
         pt = e.position()
@@ -880,8 +798,9 @@ class Canvas(QWidget):
         if ws.tool == "crop":
             self._begin_crop(pt)
             return
-        if ws.views_other_gel:
-            self._press_gel_view(pt, e)
+        if ws.tool == "measure":   # a band box on the gel under the click: picked up, or begun (see measure_canvas.py)
+            self._press_box(pt, bool(e.modifiers() & Qt.KeyboardModifier.AltModifier))
+            self.update()
             return
         if ws.placing_unit:   # "Place…" in the Ladder tab: this click sets the unit label's height
             ws.set_unit_y(self.view_px(pt)[1])
@@ -898,8 +817,42 @@ class Canvas(QWidget):
         # with several gels, the gel whose rows a click is in; only the Select tool chooses it (the other tools act on it, a
         # tick or a name belongs to it, and never change the chosen gel)
         under = None
-        if stack is not None and stack.has_strips and gel.top() <= pt.y() <= gel.bottom():
+        if stack is not None and (stack.has_strips or stack.side_by_side) and gel.top() <= pt.y() <= gel.bottom():
             under = stack.piece_at_figure_x(px[0], px[1])
+            if tool == "select" and stack.has_strips and under is not None and under.strip != ws.active_strip:
+                ws.choose_gel(under.strip)
+        if tool == "lanes" and stack is not None and stack.side_by_side:
+            # each gel has its own dividers, in its own pixels: a click on a gel chooses it and places or picks up one of its
+            # dividers there, as on a single gel
+            hit = self.hit_side_divider(pt)
+            if hit is not None:
+                k, i, part = hit
+                if k != ws.active_strip:
+                    ws.choose_gel(k)
+                q = stack.piece(k)
+                if alt:
+                    ws.delete_divider(i)
+                elif q is not None:
+                    ws.selection = ("divider", i)
+                    d = ws.lane_set.dividers[i]
+                    self.drag = ("divider", i, part, type(d)(d.x_top, d.x_bottom, d.dot_y), q.to_piece(*px))
+            elif self._edit_label(pt):
+                pass
+            elif in_gel and under is not None:
+                if under.strip != ws.active_strip:
+                    ws.choose_gel(under.strip)
+                gx, gy = under.to_piece(*px)
+                rows = ws.lane_rows
+                ws.add_divider(float(sround(gx)), float(sround(min(max(gy, rows[0]), rows[1]))))
+                xs = [dd.x_top + dd.x_bottom for dd in ws.lane_set.dividers]
+                i = min(range(len(xs)), key=lambda n: abs(xs[n] / 2 - sround(gx)))
+                ws.selection = ("divider", i)
+                d = ws.lane_set.dividers[i]
+                self.drag = ("divider", i, "move", type(d)(d.x_top, d.x_bottom, d.dot_y), (gx, gy))
+            else:
+                ws.selection = None
+            self.update()
+            return
         if tool == "lanes":
             hit = self.hit_divider(pt)
             if hit is not None:
@@ -946,7 +899,7 @@ class Canvas(QWidget):
                 pass
             elif in_gel:
                 strip, y, _ = ws.snap_in_figure(px[0], px[1], alt)
-                i = ws.add_name(y, strip=strip)
+                i = ws.add_name(y, strip=strip, live=True)   # one step with the name typed for it
                 ws.selection = ("name", i)
                 self.name_editor.emit(i, self._global(pt))
             else:
@@ -968,12 +921,13 @@ class Canvas(QWidget):
                 self.drag = ("name", i)
             elif self._edit_label(pt):
                 pass
-            elif in_gel and under is not None:
-                # a click chooses the gel under it; dragging moves it sideways, to line its lanes up under the dividers (side by
-                # side, up and down against the gel with the lanes, which stays put)
-                ws.choose_gel(under.strip)
+            elif in_gel and under is not None and stack.has_strips and not ws.shows_gel:
+                # a click chose the gel under it; dragging moves it sideways, to line its lanes up under the dividers (side by
+                # side, up and down against the gel with the lanes, which stays put). Not in a gel's own view: there is no other gel
+                # to see it move against
                 ws.selection = None
                 if not stack.side_by_side or under.strip is not None:
+                    self.gel_press = pt
                     self.drag = self._strip_drag(under, pt, px)
             else:
                 ws.selection = None
@@ -986,71 +940,12 @@ class Canvas(QWidget):
         k = q.strip
         s0 = ws.project.effective_main_shift if k is None else ws.project.strips[k - 1].shift
         per_px = 1 / (self.scale() * ws.shown_layout.pt_per_px)
-        if q.side_by_side:   # the view's scale holds while the gel is held; it fits the new figure afterwards
-            fitting = self.zoom is None
-            self.zoom = self.scale()
-            return ("strip", k, s0, pt, per_px, 0.0, fitting)
-        return ("strip", k, s0, pt, per_px, q.to_piece(px[0], 0)[0], False)
-
-    def _press_gel_view(self, pt: QPointF, e: QMouseEvent):
-        """A click on the stacked gel on view (Ladder Ticks, Band Names and Select): its ticks and names are on its own pixels."""
-        ws = self.ws
-        k = ws.active_strip
-        gx, gy = self.to_model(pt)
-        alt = bool(e.modifiers() & Qt.KeyboardModifier.AltModifier)
-        q = ws.shown_stack.piece(k) if ws.shown_stack else None
-        if ws.placing_unit:
-            if q is not None:
-                ws.set_unit_y(q.to_figure(0, gy)[1])
-            self.update()
-            return
-        in_gel = self.rect_view(0, 0, *ws.active_size).adjusted(-2, -2, 2, 2).contains(pt)
-        if ws.tool == "lanes" and ws.project.is_side_by_side:   # this gel's own dividers: click between lanes, drag, Alt-click to delete
-            rows = ws.lane_rows
-            hit = self.hit_strip_divider(pt)
-            if hit is not None:
-                i, part = hit
-                if alt:
-                    ws.delete_divider(i)
-                else:
-                    ws.selection = ("divider", i)
-                    d = ws.lane_set.dividers[i]
-                    self.drag = ("divider", i, part, type(d)(d.x_top, d.x_bottom, d.dot_y), (gx, gy))
-            elif in_gel:
-                ws.add_divider(float(sround(gx)), float(sround(min(max(gy, rows[0]), rows[1]))))
-                xs = [dd.x_top + dd.x_bottom for dd in ws.lane_set.dividers]
-                i = min(range(len(xs)), key=lambda n: abs(xs[n] / 2 - sround(gx)))
-                ws.selection = ("divider", i)
-                d = ws.lane_set.dividers[i]
-                self.drag = ("divider", i, "move", type(d)(d.x_top, d.x_bottom, d.dot_y), (gx, gy))
-            else:
-                ws.selection = None
-            self.update()
-            return
-        i = self.hit_tick_gel(pt)
-        j = self.hit_name_gel(pt) if i is None else None
-        if i is not None:
-            ws.selection = ("tick", i)
-            self.press = (pt, ("tick", i))
-            self.drag = ("gtick", i)
-        elif j is not None:
-            ws.selection = ("name", j)
-            self.press = (pt, ("name", j))
-            self.drag = ("gname", j)
-        elif ws.tool == "ladder" and in_gel and q is not None:
-            i = ws.add_tick(q.to_figure(gx, 0)[0], ws.snap_in_gel(k, gx, gy, alt), k)
-            ws.selection = ("tick", i)
-            self.tick_editor.emit(i, self._global(pt))
-        elif ws.tool == "names" and in_gel:
-            i = ws.add_name(ws.snap_in_gel(k, gx, gy, alt), strip=k)
-            ws.selection = ("name", i)
-            self.name_editor.emit(i, self._global(pt))
-        else:
-            ws.selection = None
-        self.update()
+        fitting = self.zoom is None   # the scale holds while the gel is held, even as the figure gets wider; it fits afterwards
+        self.zoom = self.scale()
+        return ("strip", k, s0, pt, per_px, 0.0 if q.side_by_side else q.to_piece(px[0], 0)[0], fitting)
 
     def mouseDoubleClickEvent(self, e: QMouseEvent):
-        """Double-clicking a gel in the figure (Select tool) opens that gel on its own."""
+        """Double-clicking a gel in the figure (Select tool) opens that gel on its own; above a lane without a label, that label."""
         ws = self.ws
         pt = e.position()
         if e.button() == Qt.MouseButton.LeftButton and ws.tool == "select" and not self.full_view and ws.shown_layout is not None:
@@ -1060,9 +955,27 @@ class Canvas(QWidget):
                 q = stack.piece_at_figure_x(vp[0], vp[1])
                 if q is not None:
                     self.drag = self.press = None
+                    ws.cancel_gesture()
                     ws.show_gel(q.strip)
                     return
+            lane = self._lane_above(pt)
+            if lane is not None and self.hit_text(pt) is None:
+                self.lane_editor.emit(lane, self._global(pt))
+                return
         super().mouseDoubleClickEvent(e)   # another press
+
+    def _lane_above(self, pt: QPointF) -> Optional[int]:
+        """The lane (numbered across all gels, side by side) under a point above the gel."""
+        ws = self.ws
+        gel = self.gel_view()
+        if not (pt.y() < gel.top() and gel.left() < pt.x() < gel.right()):
+            return None
+        x, stack = self.view_px(pt)[0], ws.shown_stack
+        if stack is not None and stack.side_by_side:
+            centers, width = ws.project.figure_lanes(stack)
+            near = min(((abs(c - x), i + 1) for i, c in enumerate(centers) if c is not None), default=None)
+            return near[1] if near is not None and near[0] <= width else None
+        return ws.geometry.lane_at(x, ws.crop.y0) if ws.geometry is not None else None
 
     def _edit_label(self, pt: QPointF) -> bool:
         """One click on a figure label opens its editor, whatever the tool."""
@@ -1109,7 +1022,10 @@ class Canvas(QWidget):
             self.pan = self.clamped(QPointF(sp.x() + pt.x() - start.x(), sp.y() + pt.y() - start.y()), self.scale())
         elif d[0] == "divider":
             _, i, part, start, spx = d
-            px = self.to_model(pt) if ws.views_other_gel else self.view_px(pt)   # a gel on its own is in its own pixels
+            px = self.view_px(pt)
+            stack = ws.shown_stack
+            if stack is not None and stack.side_by_side and stack.piece(ws.lane_gel) is not None:
+                px = stack.piece(ws.lane_gel).to_piece(*px)   # the figure, side by side: that gel's own pixels
             if part == "move":
                 rows = ws.lane_rows
                 dot = min(max(px[1], rows[0]), rows[1])
@@ -1119,30 +1035,26 @@ class Canvas(QWidget):
         elif d[0] == "tick":
             px = self.view_px(pt)
             lad = ws.project.ladder
-            lane_x = ws.project.lanes.centers[lad.lane - 1] if lad and lad.lane <= len(ws.project.lanes.centers) else px[0]
+            lane_x = ws.project.lanes.centers[lad.lane - 1] if lad and 1 <= lad.lane <= len(ws.project.lanes.centers) else px[0]
             ws.drag_tick(d[1], lane_x, px[1], alt)
         elif d[0] == "name":
             px = self.view_px(pt)
-            last = ws.project.lanes.centers[-1] if ws.project.lanes.centers else px[0]
-            ws.drag_name(d[1], last, px[1], alt)
+            a = ws.project.annotations[d[1]] if d[1] < len(ws.project.annotations) else None
+            centers = ws.project.lanes.centers   # snaps in the lane next to the edge the name is on
+            edge = (centers[0] if a is not None and a.side == "left" else centers[-1]) if centers else px[0]
+            ws.drag_name(d[1], edge, px[1], alt)
         elif d[0] == "crop":
             r = self._crop_rect(d[1], d[2], d[3], self.to_model(pt))
             if ws.active_strip is not None:
                 ws.live_strip_crop(r)
             else:
                 ws.live_crop(r)
-        elif d[0] == "gtick":
-            k = ws.active_strip
-            x0, x1 = self._lane_span(k)
-            ws.move_tick(d[1], ws.snap_in_gel(k, (x0 + x1) / 2, self.to_model(pt)[1], alt))
-        elif d[0] == "gname":
-            k = ws.active_strip
-            a = ws.project.annotations[d[1]] if d[1] < len(ws.project.annotations) else None
-            n = len(ws.project.lanes.centers)
-            x = ops.lane_x(ws.project, 1 if a is not None and a.side == "left" else n, k) if n else None
-            ws.move_name(d[1], ws.snap_in_gel(k, self.to_model(pt)[0] if x is None else x, self.to_model(pt)[1], alt))
         elif d[0] == "strip":
             _, k, s0, start, per_px, column, _fitting = d
+            if self.gel_press is not None:
+                if math.hypot(pt.x() - self.gel_press.x(), pt.y() - self.gel_press.y()) <= 3:   # still a click
+                    return
+                self.gel_press = None
             if ws.project.is_side_by_side:   # vertical: the gel follows the pointer up and down
                 ws.live_strip_shift(k, s0 - ws.strip_scale(k) * (pt.y() - start.y()) * per_px)
                 self.update()
@@ -1156,6 +1068,8 @@ class Canvas(QWidget):
                 at = self.px_view(piece.to_figure(column, 0)[0], 0)
                 now = self.clamped(self.pan, self.scale())
                 self.pan = QPointF(now.x() + pt.x() - at.x(), now.y())
+        elif d[0] == "box":
+            self.drag = ("box", self._box_dragged(d[1], pt))
         elif d[0] == "level":
             self.drag = ("level", d[1], self.to_model(pt))
         elif d[0] == "unit" and self.press is None:
@@ -1176,14 +1090,15 @@ class Canvas(QWidget):
                 ws.end_gesture("Move Band Name")
             elif kind == "crop":
                 ws.end_gesture("Crop" if ws.active_strip is None else "Gel Crop")
-            elif kind == "gtick":
-                ws.selection = ("tick", ws.end_tick_drag(d[1]))
-            elif kind == "gname":
-                ws.end_gesture("Move Band Name")
             elif kind == "strip":
                 ws.end_gesture("Line Up Gel")
-                if d[6]:   # it was fitting before the drag: it fits the new figure
-                    self.fit()
+                if d[6]:   # it was fitting before the press: it fits the figure as it is now, from where it was panned to if no gel moved
+                    if self.gel_press is None:
+                        self.fit()
+                    else:
+                        self.zoom = None
+            elif kind == "box":
+                self._box_released(d[1])
             elif kind == "level":
                 ws.straighten(d[1], d[2])
             elif kind == "unit":
@@ -1199,6 +1114,23 @@ class Canvas(QWidget):
                 self.text_editor.emit(target[1], self._global(pt))
         self.update_cursor()
         self.update()
+
+    def cancel_drag(self) -> bool:
+        """Gives up a drag that is still held, if there is one: what it changed goes back, and moving or letting go of the mouse does
+        nothing."""
+        d, self.drag = self.drag, None
+        if d is None:
+            return False
+        self.press = self.gel_press = None
+        if d[0] in ("strip", "pan"):
+            self.zoom, self.pan = self.view_before
+        ws = self.ws
+        ws.cancel_gesture()
+        if ws.selection and ws.selection[0] == "box" and ws.selected_box() is None:
+            ws.selection = None
+        self.update_cursor()
+        self.update()
+        return True
 
     def leaveEvent(self, _e):
         self.hover = None
@@ -1238,43 +1170,69 @@ class Canvas(QWidget):
             self.setCursor(Qt.CursorShape.OpenHandCursor)
             return
         if k == Qt.Key.Key_Escape:
-            if ws.tool == "crop":   # a stacked gel's crop goes back to what it was; the lanes gel's stays as dragged
-                if ws.active_strip is not None:
-                    ws.cancel_crop()
-                else:
-                    ws.set_tool("select")
+            if self.cancel_drag():   # only the drag: the tool stays
                 return
             if ws.placing_unit:
                 ws.placing_unit = False
-            ws.selection = None
+            elif ws.tool == "crop":   # the crop goes back to what it was when the tool began
+                ws.cancel_crop()
+                return
+            else:
+                ws.selection = None
             self.update()
+            self.update_cursor()
             return
         if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and ws.tool in FULL_IMAGE_TOOLS:
             ws.set_tool("select")
             return
-        if k in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down) and ws.selection is None \
-                and ws.project.strips and ws.tool not in FULL_IMAGE_TOOLS:
-            # nothing selected and several gels: left and right move the chosen gel, the one with the lanes too (its dividers,
-            # labels, ticks and names go with it), a pixel at a time (Shift: ten); side by side, up and down move the chosen
-            # gel against the gel with the lanes
-            step = 10 if e.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1
-            if ws.project.is_side_by_side:
-                if k in (Qt.Key.Key_Up, Qt.Key.Key_Down):
-                    ws.nudge_active_gel_rows(-step if k == Qt.Key.Key_Up else step)
-                    return
-            elif k in (Qt.Key.Key_Left, Qt.Key.Key_Right):
-                ws.nudge_active_gel(-step if k == Qt.Key.Key_Left else step)
-                return
-        if k in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and ws.selection:
-            kind, i = ws.selection
+        if k in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down):
+            step = 10 if e.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1   # a pixel at a time (Shift: ten)
+            self._nudge({Qt.Key.Key_Left: -step, Qt.Key.Key_Right: step}.get(k, 0), {Qt.Key.Key_Up: -step, Qt.Key.Key_Down: step}.get(k, 0))
+            return
+        if k in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and ws.selection and ws.tool_shows(ws.selection):
+            kind, i = ws.selection   # (never something the canvas isn't showing)
             if kind == "divider":
                 ws.delete_divider(i)
             elif kind == "tick":
                 ws.delete_tick(i)
             elif kind == "name":
                 ws.delete_name(i)
+            elif kind == "box" and ws.selected_box() == i:
+                ws.delete_box(i)
             return
         super().keyPressEvent(e)   # tool keys are window shortcuts now (keys.py), so they work off the canvas too
+
+    def _nudge(self, dx: int, dy: int) -> None:
+        """An arrow key: the selected divider, tick, name or box; with nothing selected the chosen gel, as a drag with the Select tool
+        does."""
+        ws = self.ws
+        p = ws.project
+        if ws.selection is not None:
+            kind, i = ws.selection
+            if not ws.tool_shows(ws.selection):   # it can't be seen: it isn't moved
+                return
+            if kind == "divider" and dx and i < len(ws.lane_set.dividers):
+                d = ws.lane_set.dividers[i]
+                ws.drag_divider(i, type(d)(d.x_top, d.x_bottom, d.dot_y), "move", float(dx), d.dot_y)
+                ws.selection = ("divider", ws.end_divider_drag(i, "Nudge Lane Divider"))
+            elif kind == "tick" and dy and p.ladder is not None and i < len(p.ladder.bands):
+                ws.move_tick(i, p.ladder.bands[i].y + dy)
+                ws.selection = ("tick", ws.end_tick_drag(i, "Nudge Ladder Tick"))
+            elif kind == "name" and dy and i < len(p.annotations):
+                ws.move_name(i, p.annotations[i].y + dy)
+                ws.end_gesture("Nudge Band Name")
+            elif kind == "box" and ws.selected_box() is not None:
+                ws.nudge_box(ws.selected_box(), dx, dy)
+            return
+        if ws.tool != "select" or ws.shows_gel or not p.strips:
+            return
+        # left and right move the chosen gel, the one with the lanes too (its dividers, labels, ticks and names go with it);
+        # side by side, up and down move the chosen gel against the gel with the lanes
+        if p.is_side_by_side:
+            if dy:
+                ws.nudge_active_gel_rows(dy)
+        elif dx:
+            ws.nudge_active_gel(dx)
 
     def keyReleaseEvent(self, e: QKeyEvent):
         if e.key() == Qt.Key.Key_Space and not e.isAutoRepeat():
@@ -1291,15 +1249,8 @@ class Canvas(QWidget):
         if ws.tool in FULL_IMAGE_TOOLS or ws.placing_unit:
             self.setCursor(Qt.CursorShape.CrossCursor)
             return
-        if ws.views_other_gel:   # a stacked gel on its own
-            h = self.hover
-            if ws.tool == "lanes" and ws.project.is_side_by_side:
-                hit = self.hit_strip_divider(h) if h is not None else None
-                self.setCursor(Qt.CursorShape.SizeHorCursor if hit and hit[1] == "move" else Qt.CursorShape.CrossCursor)
-            elif h is not None and (self.hit_tick_gel(h) is not None or self.hit_name_gel(h) is not None):
-                self.setCursor(Qt.CursorShape.SizeVerCursor)
-            else:
-                self.setCursor(Qt.CursorShape.CrossCursor if ws.tool in ("ladder", "names") else Qt.CursorShape.ArrowCursor)
+        if ws.tool == "measure":
+            self.setCursor(self._box_cursor(self.hover))
             return
         h = self.hover
         if ws.shown_layout is None or h is None:
@@ -1307,8 +1258,8 @@ class Canvas(QWidget):
             return
         in_gel = self.gel_view().contains(h)
         if ws.tool == "lanes":
-            hit = self.hit_divider(h)
-            if hit:
+            hit = self.hit_divider(h) or (self.hit_side_divider(h) or (None, None, None))[1:]
+            if hit and hit[0] is not None:
                 self.setCursor(Qt.CursorShape.SizeHorCursor if hit[1] == "move" else Qt.CursorShape.CrossCursor)
             elif self.hit_text(h):
                 self.setCursor(Qt.CursorShape.PointingHandCursor)

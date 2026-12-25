@@ -250,7 +250,7 @@ def test_9_the_app_says_so_instead_of_exporting(app, tmp_path, boxes, monkeypatc
     out = tmp_path / "figure.png"
     monkeypatch.setattr(QFileDialog, "getSaveFileName", staticmethod(lambda *a, **k: (str(out), "")))
     w.export("png")
-    assert boxes == [f"Export failed.\n\n{TOO_LARGE}"] and not out.exists()
+    assert boxes == [f"Can't export\n\n{TOO_LARGE}"] and not out.exists()
     close(w)
 
 
@@ -309,8 +309,10 @@ def test_18_the_launchers_keep_the_folder_they_run_in_off_the_module_path(tmp_pa
     (["--ticks", "60,nan"], "gelscribe: --ticks wants rows like 60,110,170\n"),
     (["--align", "manual"], "gelscribe: --align wants auto\n"),
     (["--dividers", "20,40,60,80,100", "--gel", "2", "--strict", "off", "--align", "auto"],
+     "the lanes were placed on gel 1, whose lanes every stacked gel uses\n"
      "gelscribe: Gel 2's lanes don't line up with the lanes gel's. Line it up by hand.\n"),
     (["--dividers", "20,40,60,80,100", "--gel", "2", "--strict", "on", "--align", "auto"],
+     "the lanes were placed on gel 1, whose lanes every stacked gel uses\n"
      "gelscribe: Gel 2's lanes don't line up with the lanes gel's. Line it up by hand or turn off Keep original pixels "
      "for Gel 2 to let it stretch.\n")])
 def test_21_refusals_use_the_macs_words(cut, capsys, args, said):
@@ -322,10 +324,10 @@ def test_21_counts_are_pluralized_and_align_takes_any_letter_case(cut, capsys):
     code, out, _ = run(capsys, "edit", cut, "--labels", "A", "--ticks", "60", "--name", "X@70")
     assert code == 0 and out.strip().startswith("8 lanes, 1 tick, 1 name, 2 gels")   # a one-lane label doesn't change the lanes
     code, out, _ = run(capsys, "edit", cut, "--ticks", "60,110", "--name", "Y@80")
-    assert out.strip() == "8 lanes, 3 ticks, 2 names, 2 gels"
+    assert out.strip() == "8 lanes, 2 ticks, 2 names, 2 gels"   # --ticks sets the gel's ticks: the earlier one goes
     assert run(capsys, "edit", cut, "--gel", "2", "--align", "AUTO")[0] == 0
     p = GelPackage.read(cut).project
-    assert run(capsys, "edit", cut, "--auto-lanes", "2")[1].strip().startswith("2 lanes, 3 ticks")
+    assert run(capsys, "edit", cut, "--auto-lanes", "2")[1].strip().startswith("2 lanes, 2 ticks")
 
 
 # ---------------------------------------------------------------------------------------------------- 20: docstrings, one separator

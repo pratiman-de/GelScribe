@@ -66,6 +66,12 @@ def _names(p, c):
     p.drawEllipse(QPointF(7, 7.4), 1.2, 1.2)
 
 
+def _measure(p, c):
+    p.drawLine(QPointF(3, 16.5), QPointF(17, 16.5))
+    for x, top in ((4.5, 9.5), (8.5, 4), (12.5, 7.5)):
+        p.drawRoundedRect(QRectF(x, top, 3, 14 - top), 0.8, 0.8)
+
+
 def _crop(p, c):
     p.drawPolyline(QPolygonF([QPointF(6, 2.5), QPointF(6, 14), QPointF(17.5, 14)]))
     p.drawPolyline(QPolygonF([QPointF(2.5, 6), QPointF(14, 6), QPointF(14, 17.5)]))
@@ -126,7 +132,82 @@ def _eye(p, c):
     p.drawEllipse(QPointF(10, 10), 2.4, 2.4)
 
 
-TOOL_ICONS = {"select": _select, "lanes": _lanes, "ladder": _ladder, "names": _names, "crop": _crop,
+def _eye_off(p, c):
+    _eye(p, c)
+    p.drawLine(QPointF(4, 16), QPointF(16, 4))
+
+
+def _photo(p, c):
+    p.setOpacity(0.5)
+    p.drawRoundedRect(QRectF(2.5, 4, 15, 12), 2, 2)
+    p.drawEllipse(QPointF(7, 8), 1.4, 1.4)
+    p.drawPolyline(QPolygonF([QPointF(3.5, 14.5), QPointF(8, 11), QPointF(10.5, 13), QPointF(13.5, 9.5), QPointF(17, 13)]))
+
+
+def _plus(p, c):
+    p.drawLine(QPointF(10, 4), QPointF(10, 16))
+    p.drawLine(QPointF(4, 10), QPointF(16, 10))
+
+
+def _minus(p, c):
+    p.drawLine(QPointF(4, 10), QPointF(16, 10))
+
+
+def _figures(p, c):
+    p.drawRoundedRect(QRectF(2.5, 4, 15, 12), 2, 2)
+    p.drawLine(QPointF(7.5, 4), QPointF(7.5, 16))
+    for y in (7, 9.5, 12):
+        p.drawLine(QPointF(4.4, y), QPointF(5.6, y))
+
+
+def _inspector(p, c):
+    p.drawRoundedRect(QRectF(2.5, 4, 15, 12), 2, 2)
+    p.drawLine(QPointF(12.5, 4), QPointF(12.5, 16))
+    for y in (7, 9.5, 12):
+        p.drawLine(QPointF(14.4, y), QPointF(15.6, y))
+
+
+def _copy(p, c):
+    p.drawRoundedRect(QRectF(3, 3, 9.5, 11), 1.5, 1.5)
+    p.drawPolyline(QPolygonF([QPointF(15, 6.5), QPointF(17, 6.5), QPointF(17, 17), QPointF(7.5, 17), QPointF(7.5, 16)]))
+
+
+def _export(p, c):
+    p.drawPolyline(QPolygonF([QPointF(7, 8), QPointF(4, 8), QPointF(4, 17), QPointF(16, 17), QPointF(16, 8), QPointF(13, 8)]))
+    p.drawLine(QPointF(10, 12.5), QPointF(10, 2.5))
+    p.drawPolyline(QPolygonF([QPointF(7, 5.5), QPointF(10, 2.5), QPointF(13, 5.5)]))
+
+
+def _check(p, c):
+    p.setPen(QPen(QColor(theme.C["ok"]), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.drawPolyline(QPolygonF([QPointF(4, 10.5), QPointF(8.5, 15), QPointF(16, 5.5)]))
+
+
+def _warn(p, c):
+    p.setPen(QPen(QColor(theme.C["warn"]), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.drawPolygon(QPolygonF([QPointF(10, 3), QPointF(18, 16.5), QPointF(2, 16.5)]))
+    p.drawLine(QPointF(10, 8), QPointF(10, 11.5))
+    p.drawPoint(QPointF(10, 14))
+
+
+def _sliders(p, c):
+    for y, x in ((5, 13), (10, 7), (15, 12)):
+        p.drawLine(QPointF(3, y), QPointF(17, y))
+        p.save()
+        p.setBrush(c)
+        p.drawEllipse(QPointF(x, y), 1.9, 1.9)
+        p.restore()
+
+
+def _chevron_right(p, c):
+    p.drawPolyline(QPolygonF([QPointF(7, 4), QPointF(13, 10), QPointF(7, 16)]))
+
+
+def _chevron_down(p, c):
+    p.drawPolyline(QPolygonF([QPointF(4, 7), QPointF(10, 13), QPointF(16, 7)]))
+
+
+TOOL_ICONS = {"select": _select, "lanes": _lanes, "ladder": _ladder, "names": _names, "measure": _measure, "crop": _crop,
               "straighten": _straighten, "pan": _pan}
 
 
@@ -135,4 +216,6 @@ def tool_icon(tool: str) -> QIcon:
 
 
 def icon(name: str) -> QIcon:
-    return _make({"text": _text, "snap": _snap, "contrast": _contrast, "eye": _eye}[name])
+    return _make({"text": _text, "snap": _snap, "contrast": _contrast, "eye": _eye, "eye_off": _eye_off, "photo": _photo, "plus": _plus,
+                  "minus": _minus, "figures": _figures, "inspector": _inspector, "copy": _copy, "export": _export, "check": _check,
+                  "warn": _warn, "sliders": _sliders, "chevron_right": _chevron_right, "chevron_down": _chevron_down, **TOOL_ICONS}[name])

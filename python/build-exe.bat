@@ -50,7 +50,8 @@ if not exist "dist\GelScribe\gelscribe-cli.exe" goto failed
 echo.
 echo [4/5] Zipping.
 if exist "dist\GelScribe-Windows.zip" del /q "dist\GelScribe-Windows.zip"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Compress-Archive -Path 'dist\GelScribe' -DestinationPath 'dist\GelScribe-Windows.zip' -Force" || goto failed
+rem tried again when something (an antivirus scan, say) still holds a file: Compress-Archive alone leaves that file out and says it worked
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; foreach ($i in 1..10) { try { Compress-Archive -Path 'dist\GelScribe' -DestinationPath 'dist\GelScribe-Windows.zip' -Force -ErrorAction Stop; exit 0 } catch { $e = $_; Start-Sleep -Seconds 3 } }; Remove-Item 'dist\GelScribe-Windows.zip' -Force -ErrorAction SilentlyContinue; Write-Host ('The zip could not be made: ' + $e.Exception.Message); exit 1" || goto failed
 if not exist "dist\GelScribe-Windows.zip" goto failed
 
 echo.

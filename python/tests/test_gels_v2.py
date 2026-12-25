@@ -266,6 +266,8 @@ def test_every_gel_has_its_own_switch_in_the_original_image_section(win, tmp_pat
     fp = win.inspector.panels["figure"]
     place_lanes(win)
     ws.set_tab("figure")
+    for card in (fp.cards["pixels"], fp.gels.align_card):
+        card.set_open(True)
     settle()
     assert fp.strict.isVisibleTo(fp) and not fp.keep_rows.isVisibleTo(fp)   # one gel: the one switch
     assert not ws.add_gels([second_gel(tmp_path)])   # added, chosen, and lined up with a stretch: it starts with the switch off
@@ -434,8 +436,9 @@ def figure_pt(w, strip, x=None, row=0.5) -> QPoint:
 
 
 def gel_pt(w, x, y) -> QPoint:
-    """Where pixel (x, y) of the gel on view is on the canvas."""
-    p = w.canvas.to_view(x, y)
+    """Where pixel (x, y) of the gel on view is on the canvas: its whole picture in Crop, else as a figure of its own."""
+    c = w.canvas
+    p = c.to_view(x, y) if c.full_view else c.px_view(*w.ws.shown_stack.piece(w.ws.active_strip).to_figure(x, y))
     return QPoint(round(p.x()), round(p.y()))
 
 
@@ -449,7 +452,9 @@ def test_the_switcher_chooses_and_shows_gels(two):
     ws.show_gel(1)   # the switcher's Gel 2: chosen, shown on its own, zoomed to fit
     settle()
     assert ws.shows_gel and ws.views_other_gel and ws.active_strip == 1 and zooms[-1] == "fit" and lit() == [False, False, True]
-    assert w.canvas.full_view and w.canvas.content_size() == tuple(float(v) for v in ws.active_size)
+    # a stacked gel on its own is a figure of its own too, with the labels, and only its own rows
+    assert not w.canvas.full_view and [q.strip for q in ws.shown_stack.pieces] == [1] and ws.shown_layout is not ws.layout
+    assert w.canvas.content_size() == ws.shown_layout.size and ws.shown_layout.size[1] < ws.layout.size[1]
     ws.choose_gel(None)   # a click in the Gels list moves a gel view that is showing
     assert ws.shows_gel and not ws.views_other_gel and ws.active_strip is None and zooms[-1] == "fit"
     assert ws.shown_layout is not ws.layout and not ws.shown_stack.has_strips and ws.stack.has_strips   # the lanes gel: a figure of its own
@@ -560,7 +565,7 @@ def test_a_gel_on_view_takes_ticks_and_names_on_its_own_pixels(two):
     click(w, gel_pt(w, 300, 60))
     assert len([a for a in ws.project.annotations if a.strip == 1]) == names + 1
     (popup() or w.canvas).close()
-    # the ticks and names of the gel on view are drawn on it (the whole gel, its kept part outlined)
+    # the ticks and names of the gel on view are drawn on it
     w.canvas.grab()
     assert ws.active_strip_rect.width <= gw and ws.active_strip_rect.height == gh
 
@@ -599,14 +604,13 @@ def test_a_stacked_gel_has_all_four_edges_and_corners_to_crop_and_esc_puts_them_
     ws.set_tool("crop")
     ws.reset_crop()   # Reset takes all four back to the whole gel
     assert box() == (None, None, None, None)
-    ws.choose_gel(None)   # the lanes gel: Esc leaves the tool and its crop stays
+    ws.choose_gel(None)   # the lanes gel: the same
     ws.set_tool("crop")
     lw, lh = ws.active_size
     drag(w, gel_pt(w, 0, 0), gel_pt(w, 40, 30))
-    crop = ws.project.crop
-    assert crop is not None
+    assert ws.project.crop is not None
     QTest.keyClick(w.canvas, Qt.Key.Key_Escape)
-    assert ws.tool == "select" and ws.project.crop == crop
+    assert ws.tool == "select" and ws.project.crop is None
 
 
 def test_dragging_a_gel_sideways_and_the_gel_with_the_lanes_moves_by_the_pointers_distance_and_nothing_else(two):
@@ -750,7 +754,8 @@ def test_the_canvas_paints_each_gel_over_its_own_columns_and_the_line_in_its_col
     assert px(inside)[0] < 250   # and the gel itself where it has them
     gray = round(0.2126 * 255 + 0.7152 * 51)   # the gel is gray: the line takes the brightness of its color
     line = c.px_view((q.left + q.right) / 2, (ws.stack.piece(None).bottom + q.top) / 2)
-    assert abs(px(line)[0] - gray) <= 3 and px(line)[0] == px(line)[1] == px(line)[2]
+    rows = [img.pixelColor(round(line.x()), round(line.y()) + d).getRgb()[:3] for d in range(-3, 4)]   # (the chosen gel's outline runs along it)
+    assert any(r == g == b and abs(r - gray) <= 3 for r, g, b in rows)
     assert g.crop.x0 <= q.left and g.crop.x1 >= q.right
 
 

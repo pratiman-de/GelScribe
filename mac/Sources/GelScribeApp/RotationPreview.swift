@@ -80,9 +80,7 @@ struct RotationBuild {
     /// What a build finished in the background brings.
     struct Result: @unchecked Sendable {
         var working: WorkingImage
-        var dark: GrayImage
-        var view: CGImage?
-        var proxy: CGImage?
+        var views: GelViews
     }
 
     /// Whether to start the build for `rotation` now: not while one is running (its landing looks again), and not until the angle
@@ -97,5 +95,28 @@ struct RotationBuild {
             return false
         }
         return true
+    }
+}
+
+/// A gel's full-frame screen image with its brightness & contrast, in two sizes, each made when it is first asked for: every pixel, and
+/// for a big gel one of at most `RotationPreview.maxSide` pixels, for drawing it much smaller than its pixels (see
+/// `Workspace.viewReduced`). Mostly only the small one is ever wanted.
+nonisolated final class GelViews: @unchecked Sendable {
+    private let working: WorkingImage, project: GelProject, enhance: Bool
+    private let lock = NSLock()
+    private var full: CGImage?, small: CGImage?
+
+    init(_ working: WorkingImage, project: GelProject, enhance: Bool) { self.working = working; self.project = project; self.enhance = enhance }
+
+    func view(reduced: Bool) -> CGImage? {
+        lock.withLock {
+            guard reduced, max(working.width, working.height) > RotationPreview.maxSide else {
+                if full == nil { full = working.viewImage(project: project, enhance: enhance) }
+                return full
+            }
+            full = nil   // zoomed out again: made anew when it is wanted
+            if small == nil { small = working.viewImage(project: project, enhance: enhance, maxSide: RotationPreview.maxSide) }
+            return small
+        }
     }
 }

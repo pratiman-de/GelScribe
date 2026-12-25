@@ -1,207 +1,91 @@
 import AppKit
+import Combine
+import Sparkle
 import SwiftUI
 
-/// A newer release found on GitHub.
-struct ReleaseInfo: Equatable {
-    let version: String   // without a leading "v"
-    let url: URL
-    let notes: String
-}
+/// Updates, through Sparkle: once a day it reads the list of releases on GitHub (appcast.xml, attached to the latest one). When there is
+/// a newer GelScribe it says so, with an Install button. An update is only installed if it is signed with GelScribe's own key: the
+/// other half of that key is in Info.plist, written by make-app.sh.
+final class AppUpdates {
+    static let shared = AppUpdates()
+    static let releases = URL(string: "https://github.com/pratiman-de/GelScribe/releases/latest")!
+    /// The setting of GelScribe 0.1.2 and earlier, which checked by itself.
+    static let oldSettingKey = "updateCheckEnabled"
 
-/// The update notice: asks GitHub (once a day, in the background) whether a newer release exists and offers a link.
-/// Nothing is downloaded or installed, and nothing but the request itself is sent.
-enum UpdateCheck {
-    static let enabledKey = "updateCheckEnabled"
-    static let lastCheckKey = "lastUpdateCheck"
-    static let interval: TimeInterval = 24 * 3600
-    static let endpoint = URL(string: "https://api.github.com/repos/pratiman-de/GelScribe/releases/latest")!
+    private let controller: SPUStandardUpdaterController?
+    /// Nil in a copy built without the key, and in the tests: such a copy can't install updates, and never checks by itself.
+    var updater: SPUUpdater? { controller?.updater }
 
-    /// What the check found. `skipped` is an automatic check that wasn't due (or is turned off).
-    enum Outcome: Equatable { case newer(ReleaseInfo), upToDate, failed, skipped }
-
-    /// Returns the response body. Tests pass their own; the app's does the request.
-    typealias Fetch = @Sendable (URLRequest) async throws -> Data
-
-    /// The running version, from Info.plist (written by make-app.sh).
-    nonisolated static var currentVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+    init(info: [String: Any] = Bundle.main.infoDictionary ?? [:]) {
+        controller = Self.canUpdate(info)
+            ? SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil) : nil
     }
 
-    /// "v0.1.1" or "0.1.1" as numbers; nil when it doesn't start with dotted numbers. A suffix ("0.2.0-beta") is ignored, as in the
-    /// Python version: the numbers before it are what counts.
-    nonisolated static func parts(_ tag: String) -> [Int]? {
-        var s = tag.trimmingCharacters(in: .whitespacesAndNewlines)
-        if s.hasPrefix("v") || s.hasPrefix("V") { s.removeFirst() }
-        var out: [Int] = []
-        for piece in s.split(separator: ".", omittingEmptySubsequences: false) {
-            let digits = piece.prefix { $0.isASCII && $0.isNumber }
-            guard !digits.isEmpty, let n = Int(digits) else { break }
-            out.append(n)
-            if digits.count != piece.count { break }   // "1-beta": the number, then the suffix ends it
-        }
-        return out.isEmpty ? nil : out
+    static func canUpdate(_ info: [String: Any]) -> Bool {
+        // (localhost: a trial of an update on this Mac, before it is published)
+        guard let feed = (info["SUFeedURL"] as? String).flatMap(URL.init), feed.scheme == "https" || feed.host() == "localhost",
+              let key = info["SUPublicEDKey"] as? String else { return false }
+        return Data(base64Encoded: key)?.count == 32
     }
 
-    /// Numeric, part by part (0.10 > 0.9, 0.1 < 0.1.1); missing parts count as 0.
-    nonisolated static func isNewer(_ candidate: String, than current: String) -> Bool {
-        guard let a = parts(candidate), let b = parts(current) else { return false }
-        for i in 0..<max(a.count, b.count) {
-            let x = i < a.count ? a[i] : 0, y = i < b.count ? b[i] : 0
-            if x != y { return x > y }
-        }
-        return false
-    }
-
-    /// tag_name, html_url and body from a GitHub "latest release" response; nil when anything needed is missing.
-    nonisolated static func parseRelease(_ data: Data) -> ReleaseInfo? {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let tag = json["tag_name"] as? String, parts(tag) != nil,
-              let link = json["html_url"] as? String, let url = URL(string: link), url.scheme == "https" else { return nil }
-        let version = tag.trimmingCharacters(in: .whitespacesAndNewlines).drop { $0 == "v" || $0 == "V" }
-        return ReleaseInfo(version: String(version), url: url, notes: json["body"] as? String ?? "")
-    }
-
-    /// The first lines of the release notes, blank lines dropped, markdown headings without their #.
-    nonisolated static func excerpt(_ notes: String, maxLines: Int = 6) -> String {
-        notes.split(whereSeparator: \.isNewline)
-            .map { String($0.trimmingCharacters(in: .whitespaces).drop { $0 == "#" }).trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }.prefix(maxLines).joined(separator: "\n")
-    }
-
-    static func isEnabled(_ defaults: UserDefaults = .standard) -> Bool {
-        defaults.object(forKey: enabledKey) as? Bool ?? true
-    }
-
-    /// Whether an automatic check is due now.
-    static func isDue(now: Date, defaults: UserDefaults = .standard) -> Bool {
-        guard isEnabled(defaults) else { return false }
-        guard let last = defaults.object(forKey: lastCheckKey) as? Date else { return true }
-        return now.timeIntervalSince(last) >= interval || last > now
-    }
-
-    /// One check. Automatic checks (`manual: false`) honor the setting and the 24 hour throttle; a manual one always asks.
-    /// The time is stored only after an answer arrived, so any error means trying again next launch.
-    static func run(manual: Bool, current: String = currentVersion, now: Date = Date(),
-                    defaults: UserDefaults = .standard, fetch: Fetch = defaultFetch) async -> Outcome {
-        if !manual && !isDue(now: now, defaults: defaults) { return .skipped }
-        var request = URLRequest(url: endpoint, timeoutInterval: 10)
-        request.setValue("GelScribe/\(current)", forHTTPHeaderField: "User-Agent")
-        guard let data = try? await fetch(request), let release = parseRelease(data) else { return .failed }
-        defaults.set(now, forKey: lastCheckKey)
-        return isNewer(release.version, than: current) ? .newer(release) : .upToDate
-    }
-
-    static let defaultFetch: Fetch = { request in
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-        return data
-    }
-}
-
-/// Shows the results: a sheet on the front window (a small panel when there is none), never a blocking alert.
-@MainActor
-final class UpdateNotice {
-    static let shared = UpdateNotice()
-    private var showing = false
-
-    /// On launch, in the background: silent unless a newer release is found.
-    func checkOnLaunch() {
-        Task {
-            if case .newer(let release) = await UpdateCheck.run(manual: false) { present(release) }
+    /// On launch: from here on Sparkle checks once a day, unless that is turned off. A version that has just been installed checks at
+    /// once, however short ago the one before it did.
+    func start() {
+        guard let controller else { return }
+        if Self.takeOldSetting(.standard) { controller.updater.automaticallyChecksForUpdates = false }
+        controller.startUpdater()
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        if Self.isFirstLaunch(of: build, .standard), controller.updater.automaticallyChecksForUpdates {
+            controller.updater.checkForUpdatesInBackground()
         }
     }
 
-    /// Help › Check for Updates…: checks now and always says what it found.
+    static let lastBuildKey = "lastBuildRun"
+    /// Whether this version hasn't run here before (the one that ran last was another). True once.
+    static func isFirstLaunch(of build: String, _ defaults: UserDefaults) -> Bool {
+        defer { defaults.set(build, forKey: lastBuildKey) }
+        return defaults.string(forKey: lastBuildKey) != build
+    }
+
+    /// Whether the user had turned checking off in 0.1.2 or earlier. Asked once: the old setting is removed.
+    static func takeOldSetting(_ defaults: UserDefaults) -> Bool {
+        defer { defaults.removeObject(forKey: oldSettingKey) }
+        return defaults.object(forKey: oldSettingKey) as? Bool == false
+    }
+
+    /// GelScribe › Check for Updates…: checks now and always says what it found. Without the updater, the releases page.
     func checkNow() {
-        Task {
-            switch await UpdateCheck.run(manual: true) {
-            case .newer(let release): present(release)
-            case .upToDate: info("GelScribe \(UpdateCheck.currentVersion) is the latest version.")
-            default: info("Couldn't check for updates. Check your internet connection.")
-            }
-        }
-    }
-
-    private var frontWindow: NSWindow? {
-        NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first { $0.isVisible && $0.styleMask.contains(.titled) && !($0 is NSPanel) }
-    }
-
-    private func info(_ text: String) {
-        let alert = NSAlert()
-        alert.messageText = text
-        if let w = frontWindow { alert.beginSheetModal(for: w) } else { alert.runModal() }
-    }
-
-    private func present(_ release: ReleaseInfo) {
-        guard !showing else { return }
-        showing = true
-        let panel = NSPanel(contentViewController: NSHostingController(rootView: UpdateNoticeView(release: release) { [weak self] in
-            self?.close($0)
-        }))
-        panel.styleMask = [.titled]
-        panel.title = ""
-        if let w = frontWindow { w.beginSheet(panel) } else { panel.center(); panel.makeKeyAndOrderFront(nil) }
-    }
-
-    private func close(_ panel: NSWindow?) {
-        showing = false
-        guard let panel else { return }
-        if let parent = panel.sheetParent { parent.endSheet(panel) }
-        panel.orderOut(nil)
+        if let controller { controller.checkForUpdates(nil) } else { NSWorkspace.shared.open(Self.releases) }
     }
 }
 
-private struct UpdateNoticeView: View {
-    let release: ReleaseInfo
-    let done: (NSWindow?) -> Void
-    @State private var window: NSWindow?
+/// The updater's two settings. Sparkle keeps them itself, and its own window can change them too.
+private struct UpdateSettings: View {
+    let updater: SPUUpdater
+    @State private var checks = true
+    @State private var installs = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("GelScribe \(release.version) is available").font(.headline)
-            Text("You have \(UpdateCheck.currentVersion).").foregroundStyle(.secondary)
-            let notes = UpdateCheck.excerpt(release.notes)
-            if !notes.isEmpty { Text(notes).font(.callout).lineLimit(6).fixedSize(horizontal: false, vertical: true) }
-            HStack {
-                Button("Don't show this again") {
-                    UserDefaults.standard.set(false, forKey: UpdateCheck.enabledKey)
-                    done(window)
-                }
-                Spacer()
-                Button("Later") { done(window) }.keyboardShortcut(.cancelAction)
-                Button("Download") {
-                    NSWorkspace.shared.open(release.url)
-                    done(window)
-                }.keyboardShortcut(.defaultAction)
-            }
-            .padding(.top, 4)
-        }
-        .padding(20)
-        .frame(width: 420)
-        .background(WindowGrabber { window = $0 })
+        Toggle("Check for updates once a day", isOn: Binding(get: { checks }, set: { updater.automaticallyChecksForUpdates = $0 }))
+            .onReceive(updater.publisher(for: \.automaticallyChecksForUpdates)) { checks = $0 }
+        Toggle("Download updates and install them when GelScribe quits",
+               isOn: Binding(get: { installs }, set: { updater.automaticallyDownloadsUpdates = $0 }))
+            .onReceive(updater.publisher(for: \.automaticallyDownloadsUpdates)) { installs = $0 }
+            .disabled(!checks)
+        Text("GelScribe asks GitHub whether a newer release exists and sends nothing but that request. Nothing is installed without asking you, unless you turn on the second switch.")
+            .font(.caption).foregroundStyle(.secondary)
     }
 }
 
-private struct WindowGrabber: NSViewRepresentable {
-    let found: (NSWindow?) -> Void
-    func makeNSView(context: Context) -> NSView {
-        let v = NSView()
-        DispatchQueue.main.async { found(v.window) }
-        return v
-    }
-    func updateNSView(_ nsView: NSView, context: Context) {}
-}
-
-/// Settings › General.
+/// Settings › General: updates, the default export resolution and what new scans start with.
 struct GeneralSettings: View {
-    @AppStorage(UpdateCheck.enabledKey) private var updates = true
     var body: some View {
         Form {
-            Toggle("Check for updates when GelScribe opens", isOn: $updates)
-            Text("Once a day GelScribe asks GitHub whether a newer release exists. It sends nothing but that request, and downloads nothing.")
-                .font(.caption).foregroundStyle(.secondary)
+            if let updater = AppUpdates.shared.updater { Section { UpdateSettings(updater: updater) } }
+            Section { ExportDefaultSettings() }
+            Section { NewScanSettingsView() }
         }
         .formStyle(.grouped)
-        .frame(width: 620, height: 200)
+        .frame(width: 620, height: 520)
     }
 }

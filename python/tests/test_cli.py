@@ -447,3 +447,14 @@ def test_a_gel_has_its_own_crop_and_group_labels_their_own_angle_from_the_comman
     code, _, err = run(capsys, "edit", out.strip(), "--group-angle", 45)
     assert code == 0 and "there are no group labels yet" in err
     assert "--group-angle DEG" in run(capsys, "help")[1]
+
+
+def test_every_way_in_knows_every_command():
+    """The launchers and `python -m gelscribe` each list the commands; one missing there would open the window instead."""
+    sh = (ROOT / "GelScribe.sh").read_text(encoding="utf-8").split("mode=cli")[0].splitlines()[-1]
+    bat = next(x for x in (ROOT / "GelScribe.bat").read_text(encoding="ascii").splitlines() if '"MODE=cli"' in x)
+    module = (ROOT / "gelscribe" / "__main__.py").read_text(encoding="utf-8").split("sys.argv[1] in (")[1].split("):")[0]
+    for command in (*cli.COMMANDS, "help"):
+        assert command in sh.replace("|", " ").replace(")", " ").split(), f"GelScribe.sh: {command}"
+        assert command in bat.split("(")[1].split(")")[0].split(), f"GelScribe.bat: {command}"
+        assert f'"{command}"' in module, f"__main__.py: {command}"

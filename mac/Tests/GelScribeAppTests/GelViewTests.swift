@@ -203,11 +203,10 @@ private let cutBlotPackage: GelPackage = {
         undo.groupsByEvent = true
     }
 
-    /// Where the canvas puts a figure of `content` points, or a whole gel (its own 120-point margins): the same arithmetic as the canvas
-    /// (the switcher keeps the top 100 points free).
-    func place(_ x: Double, _ y: Double, content: CGSize, gel: Bool) -> CGPoint {
-        let side: CGFloat = gel ? 120 : 0
-        let a = CGRect(x: 92 + side, y: 100, width: 1440 - 92 - 352 - 2 * side, height: 900 - 100 - 76)
+    /// Where the canvas puts a figure of `content` points, or a whole gel (cropping): the same arithmetic as the canvas (the switcher
+    /// keeps the top 100 points free).
+    func place(_ x: Double, _ y: Double, content: CGSize) -> CGPoint {
+        let a = CGRect(x: 92, y: 100, width: 1440 - 92 - 352, height: 900 - 100 - 76)
         let sc = min(a.width / content.width, a.height / content.height)
         return CGPoint(x: (a.midX - content.width * sc / 2).rounded() + x * sc, y: (a.midY - content.height * sc / 2).rounded() + y * sc)
     }
@@ -215,11 +214,12 @@ private let cutBlotPackage: GelPackage = {
     func figurePoint(strip: Int?, x: Double? = nil, row: Double = 0.5) -> CGPoint {
         let l = ws.shownLayout!, piece = ws.stack.piece(strip: strip)!
         let pt = l.point(x: x ?? (ws.crop.x0 + ws.crop.width * 0.8), y: piece.top + (piece.bottom - piece.top) * row)
-        return place(pt.x, pt.y, content: l.size, gel: false)
+        return place(pt.x, pt.y, content: l.size)
     }
-    /// A point of the gel on view, in its own pixels.
+    /// A point of the gel on view (a small figure of its own), in its own pixels.
     func gelPoint(_ x: Double, _ y: Double) -> CGPoint {
-        place(x, y, content: CGSize(width: ws.activeSize.width, height: ws.activeSize.height), gel: true)
+        let f = ws.shownStack.piece(strip: ws.activeStrip)!.toFigure(x: x, y: y)
+        return canvas.viewPoint(figureX: f.x, y: f.y)!
     }
 
     func event(_ type: NSEvent.EventType, _ p: CGPoint, count: Int = 1, option: Bool = false) -> NSEvent {
@@ -302,7 +302,7 @@ private let cutBlotPackage: GelPackage = {
         ws.tool = .lanes
         let dividers = ws.project.lanes.dividers.count
         let l = ws.shownLayout!, at = l.point(x: 1000, y: 120)
-        b.click(b.place(at.x, at.y, content: l.size, gel: false))
+        b.click(b.place(at.x, at.y, content: l.size))
         #expect(ws.project.lanes.dividers.count == dividers + 1)
     }
 
@@ -311,7 +311,7 @@ private let cutBlotPackage: GelPackage = {
         ws.activeStrip = 1
         ws.tool = .crop   // chosen in the figure
         let w = Double(ws.activeSize.width), h = Double(ws.activeSize.height)
-        func at(_ x: Double, _ y: Double) -> CGPoint { b.place(x, y, content: CGSize(width: w, height: h), gel: false) }
+        func at(_ x: Double, _ y: Double) -> CGPoint { b.place(x, y, content: CGSize(width: w, height: h)) }
         func crop() -> (Double?, Double?, Double?, Double?) {
             let s = ws.project.strips[0]
             return (s.left, s.top, s.right, s.bottom)
@@ -342,7 +342,7 @@ private let cutBlotPackage: GelPackage = {
         ws.showGel(1)   // its own view: the same crop tool
         ws.tool = .crop
         let w = Double(ws.activeSize.width), h = Double(ws.activeSize.height)
-        func at(_ x: Double, _ y: Double) -> CGPoint { b.place(x, y, content: CGSize(width: w, height: h), gel: true) }
+        func at(_ x: Double, _ y: Double) -> CGPoint { b.place(x, y, content: CGSize(width: w, height: h)) }
         let whole = ws.project.strips[0]
         b.drag(from: at(0, 0), to: at(100, 60))
         b.drag(from: at(w, h), to: at(w - 40, h - 25))
@@ -360,13 +360,13 @@ private let cutBlotPackage: GelPackage = {
         #expect(ws.project.strips[0].left == 70)
         b.key(53)
         #expect(ws.project.strips[0].left == 30 && ws.project.strips[0].top == 20)
-        // the gel with the lanes keeps working as it did: Esc leaves the tool and the crop stays
+        // and so on the gel with the lanes
         ws.showGel(nil)
         ws.tool = .crop
         let lw = Double(ws.activeSize.width), lh = Double(ws.activeSize.height)
-        b.drag(from: b.place(0, 0, content: CGSize(width: lw, height: lh), gel: false), to: b.place(40, 30, content: CGSize(width: lw, height: lh), gel: false))
         let lanesCrop = ws.project.crop
-        #expect(lanesCrop != nil)
+        b.drag(from: b.place(0, 0, content: CGSize(width: lw, height: lh)), to: b.place(40, 30, content: CGSize(width: lw, height: lh)))
+        #expect(ws.project.crop != lanesCrop)
         b.key(53)
         #expect(ws.tool == .select && ws.project.crop == lanesCrop)
         // Reset on a stacked gel takes all four back to the whole gel
@@ -404,7 +404,7 @@ private let cutBlotPackage: GelPackage = {
         ws.activeStrip = 1
         ws.tool = .crop
         let w = Double(ws.activeSize.width), h = Double(ws.activeSize.height)
-        func at(_ x: Double, _ y: Double) -> CGPoint { b.place(x, y, content: CGSize(width: w, height: h), gel: false) }
+        func at(_ x: Double, _ y: Double) -> CGPoint { b.place(x, y, content: CGSize(width: w, height: h)) }
         // the columns under the lanes gel's crop: 1.0237 × 100 - 129.85 is before the gel starts, 1.0237 × 900 - 129.85 is 791
         #expect(ws.activeStripRect == PixelRect(x0: 0, y0: 0, x1: 791, y1: h))
         // dragging only the top edge leaves it following
@@ -459,6 +459,10 @@ private let cutBlotPackage: GelPackage = {
         let b = try Bench(), ws = b.ws
         ws.activeStrip = nil
         let gel2 = ws.project.strips[0].shift
+        ws.tool = .measure
+        b.key(124)   // only the Select tool moves a gel
+        #expect(ws.project.mainShift == 0)
+        ws.tool = .select
         b.key(124)   // → with nothing selected
         #expect(ws.project.mainShift == -1 && ws.activeShift == -1)
         b.key(123)

@@ -2,98 +2,86 @@ import GelKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// A document's window. SwiftUI makes a new value of this whenever it likes and keeps only the first one's state, so the workspace,
+/// which decodes the project's images, is made when the window is first drawn and never with the value.
 struct ContentView: View {
     @ObservedObject var document: GelDocument
     let fileURL: URL?
-    @State private var ws: Workspace
+    @State private var kept = KeptWorkspace()
+
+    var body: some View { WindowContent(document: document, fileURL: fileURL, ws: kept.workspace(for: document)) }
+}
+
+private final class KeptWorkspace {
+    private var made: Workspace?
+    func workspace(for document: GelDocument) -> Workspace {
+        if let made { return made }
+        let ws = Workspace(document: document)
+        made = ws
+        return ws
+    }
+}
+
+struct WindowContent: View {
+    @ObservedObject var document: GelDocument
+    let fileURL: URL?
+    @Bindable var ws: Workspace
     @Environment(\.undoManager) private var undoManager
     @Environment(\.openSettings) private var openSettings
     @AppStorage(AppAppearance.key) private var appearance: AppAppearance = .dark
-
-    init(document: GelDocument, fileURL: URL?) {
-        self.document = document
-        self.fileURL = fileURL
-        _ws = State(initialValue: Workspace(document: document))
-    }
 
     var body: some View {
         ZStack {
             Color(nsColor: Chrome.backdrop).ignoresSafeArea()
             if document.hasImage {
-                CanvasView(workspace: ws, project: document.project, tool: ws.tool, selection: ws.selection,
-                           showGuides: ws.showGuides, enhanceView: ws.enhanceView, inspectorVisible: ws.inspectorVisible,
-                           zoomRequest: ws.zoomRequest, activeStrip: ws.activeStrip, stripSizes: ws.stripSizes, showsGel: ws.showsGel)
-                    .ignoresSafeArea()
-                HStack(alignment: .top) {
-                    ToolPalette(ws: ws).padding(.leading, 14).padding(.top, 14)
-                    Spacer()
-                    if ws.inspectorVisible {
-                        Inspector(ws: ws, document: document)
-                            .padding(.trailing, 14).padding(.vertical, 14)
-                            .transition(.move(edge: .trailing).combined(with: .opacity))
-                    }
-                }
-                // with two gels or more: the figure or one gel on its own, centered above the canvas area
-                if !document.project.strips.isEmpty {
-                    VStack {
-                        HStack {
-                            Spacer(minLength: 0)
-                            GelSwitcher(ws: ws)
-                            Spacer(minLength: 0)
+                // the tools in a row along the top; under it the column of figures (when shown) and the canvas
+                VStack(spacing: 0) {
+                    TopBar(ws: ws)
+                    Rectangle().fill(Color.ink.opacity(0.1)).frame(height: 1)
+                    HStack(spacing: 0) {
+                        if ws.showsFigureBrowser {
+                            FigureBrowser(ws: ws)
+                            Rectangle().fill(Color.ink.opacity(0.1)).frame(width: 1)
                         }
-                        .padding(.leading, 76)
-                        .padding(.trailing, ws.inspectorVisible ? 340 : 14)
-                        .padding(.top, 14)
-                        Spacer()
+                        CanvasArea(ws: ws, document: document)
                     }
-                }
-                // centered under the canvas area, never under the inspector
-                VStack {
-                    Spacer()
-                    HStack {
-                        Spacer(minLength: 0)
-                        StatusPill(ws: ws, lanes: document.project.laneCount)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.leading, 76)
-                    .padding(.trailing, ws.inspectorVisible ? 340 : 14)
-                    .padding(.bottom, 16)
                 }
             } else {
-                DropZone { urls in adopt(urls) }
+                DropZone(onImages: { urls in adopt(urls) }, onPasteFigure: { ws.pasteFigure(from: ws.clipboard) })
             }
         }
         .preferredColorScheme(appearance.colorScheme)
         .toolbar {
             if document.hasImage {
                 ToolbarItem(placement: .primaryAction) {
-                    StrictBadge(kept: ws.pixelsKept) { ws.inspectorTab = .figure; ws.inspectorVisible = true; ws.revealStrict += 1 }
+                    StrictBadge(kept: ws.pixelsKept) { ws.showOriginalPixels() }
                 }
                 ToolbarSpacer(.fixed, placement: .primaryAction)
             }
             ToolbarItemGroup(placement: .primaryAction) {
-                Button { ws.copyFigure() } label: { Label("Copy Figure", systemImage: "doc.on.doc") }
-                    .help("Copy the figure as PDF + PNG (⇧⌘C)")
+                Button { ws.copyFigure() } label: { Label(ws.copyTitle, systemImage: "doc.on.doc") }
+                    .help((ws.exportSubject.map { "Copy \($0) on its own, as its view shows it: a picture (PDF and PNG) for other apps, and a one-gel figure for another GelScribe project" }
+                          ?? "Copy the figure: a picture (PDF and PNG) for other apps, and the figure itself for another GelScribe project") + ShortcutStore.shared.hint(.copyFigure))
                     .disabled(!document.hasImage)
                 Menu {
-                    Button("PDF…") { ws.export(.pdf, suggestedName: exportName + ".pdf") }
-                    Button("TIFF…") { ws.export(.tiff, suggestedName: exportName + ".tiff") }
-                    Button("PNG…") { ws.export(.png, suggestedName: exportName + ".png") }
-                    Button("SVG…") { ws.export(.svg, suggestedName: exportName + ".svg") }
+                    Button(ws.exportTitle("PDF")) { ws.export(.pdf, suggestedName: ws.exportBaseName + ".pdf") }
+                    Button(ws.exportTitle("TIFF")) { ws.export(.tiff, suggestedName: ws.exportBaseName + ".tiff") }
+                    Button(ws.exportTitle("PNG")) { ws.export(.png, suggestedName: ws.exportBaseName + ".png") }
+                    Button(ws.exportTitle("SVG")) { ws.export(.svg, suggestedName: ws.exportBaseName + ".svg") }
                 } label: { Label("Export", systemImage: "square.and.arrow.up") }
                     .disabled(!document.hasImage)
             }
             ToolbarSpacer(.fixed, placement: .primaryAction)
             ToolbarItem(placement: .primaryAction) {
                 Button { withAnimation(.snappy) { ws.inspectorVisible.toggle() } } label: { Label("Inspector", systemImage: "sidebar.right") }
-                    .help("Show or hide the inspector (⌥⌘I)")
+                    .help("Show or hide the inspector" + ShortcutStore.shared.hint(.toggleInspector))
             }
         }
         .alert("Use brightness & contrast in exports?", isPresented: $ws.pendingContrastExport) {
             Button("Turn Off Keep Original Pixels") { ws.applyContrastForExport() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(verbatim: "Exports will show \(ws.project.strips.isEmpty ? "the gel" : ws.activeName) at display range \(ws.displayRangeText) instead of its original values, like ImageJ's Apply. Each file records the range, and your original file stays untouched. With Keep original pixels off you can also rotate and fill.")
+            Text(verbatim: "Exports will show \(ws.project.strips.isEmpty ? "the gel" : ws.activeName) at display range \(ws.exportRangeText) instead of its original values, like ImageJ's Apply. Each file records the range, and your original file stays untouched. With Keep original pixels off you can also rotate and fill.")
         }
         .alert("Turn off Keep original pixels to straighten?", isPresented: Binding(get: { ws.pendingStraighten != nil },
                                                                                    set: { if !$0 { ws.pendingStraighten = nil } })) {
@@ -121,11 +109,31 @@ struct ContentView: View {
         } message: {
             Text(verbatim: "At \(Int(ws.pendingExportDPI ?? 0)) dpi the gel's pixels are recalculated, so PNG and TIFF exports won't carry the original values (native is \(ws.nativeDPI) dpi). Your original file, PDF and SVG are unaffected, and each PNG or TIFF records the resampling.")
         }
+        .alert("Add the second channel?", isPresented: Binding(get: { ws.secondChannelOffer != nil },
+                                                              set: { if !$0 { ws.secondChannelOffer = nil } })) {
+            Button(NewScanSettings.addButtonTitle(overlay: ws.secondChannelAddsOverlay)) { ws.addSecondChannel() }
+            Button("Not Now", role: .cancel) { ws.secondChannelOffer = nil }
+        } message: {
+            Text(verbatim: NewScanSettings.offerMessage(name: ws.secondChannelOffer?.name ?? "", overlay: ws.secondChannelAddsOverlay))
+        }
+        .sheet(isPresented: Binding(get: { ws.overlayChoice != nil }, set: { if !$0 { ws.overlayChoice = nil } })) {
+            AddOverlaySheet(ws: ws, document: document)
+        }
         .focusedSceneValue(\.workspace, ws)
         .onAppear {
             ws.undoManager = undoManager
             ws.fileURL = fileURL
+            if let url = document.openedFrom {   // a new project from an image file: once, never for one opened from disk
+                document.openedFrom = nil
+                ws.sayWhatOpened()
+                ws.lookForSecondChannel(of: url)
+            }
+            if let other = document.zipChannel {   // the same for one made from a LI-COR zip, with the zip's other channel
+                document.zipChannel = nil
+                ws.lookForSecondChannel(other)
+            }
             AppRegistry.shared.register(ws)
+            ws.refreshClipboard()
             LaunchOptions.shared.apply(to: ws)
             if LaunchOptions.shared.openSettingsRequested {
                 LaunchOptions.shared.openSettingsRequested = false
@@ -133,30 +141,91 @@ struct ContentView: View {
             }
         }
         .onDisappear { AppRegistry.shared.unregister(ws) }
+        // the column's Paste Figure follows the clipboard, which other apps and windows change while this one is behind them
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in ws.refreshClipboard() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in ws.refreshClipboard() }
         .onChange(of: undoManager) { _, u in ws.undoManager = u }
         .onChange(of: document.project) { _, _ in ws.refreshCaches() }   // cheap unless pixels changed
+        .onChange(of: document.currentFigureID) { _, _ in ws.refreshCaches() }   // another figure (an undo went to it), even one just like it
         .onChange(of: fileURL) { _, u in ws.fileURL = u }
     }
 
-    private var exportName: String {
-        ((document.project.title?.isEmpty == false ? document.project.title! : document.project.image) as NSString).deletingPathExtension
-    }
-
-    /// The first image starts the project; any others are stacked under it as more gels, in order.
+    /// The first image starts the project; any others are stacked under it as more gels, in order. A LI-COR zip on its own starts
+    /// the project from its 700 channel and offers the 800; a zip among other files is refused like any file that isn't an image.
     private func adopt(_ urls: [URL]) {
         guard let url = urls.first else { return }
         do {
             let data = try Data(contentsOf: url)
-            try document.adopt(imageData: data, name: url.lastPathComponent, undoManager: undoManager)
+            if urls.count == 1, ZipReader.isZip(data) {
+                let made = try Workspace.packageFromZip(data, name: url.lastPathComponent, defaults: ws.defaults)
+                document.adopt(package: made.package, undoManager: undoManager)
+                ws.refreshCaches()
+                ws.tool = .lanes
+                ws.zoomRequest = .fit
+                if let other = made.other { ws.lookForSecondChannel(other) }
+                return
+            }
+            try document.adopt(imageData: data, name: url.lastPathComponent, invertRawScan: NewScanSettings.invertsNewScans(ws.defaults),
+                               undoManager: undoManager)
             ws.refreshCaches()
-            if urls.count > 1 {
-                ws.addGels(Array(urls.dropFirst()))
+            if urls.count == 1 { ws.sayWhatOpened() } else {
+                ws.addGels(Array(urls.dropFirst()), after: [(url.lastPathComponent, data)])
                 ws.activeStrip = nil   // lanes first, on the gel that has them
             }
             ws.tool = .lanes
             ws.zoomRequest = .fit
+            ws.lookForSecondChannel(of: url)   // a LI-COR scan's other channel, offered once (only while it is the one gel)
         } catch {
-            NSAlert(error: error).runModal()   // not an image, or 32-bit floating point: says why
+            NSAlert(error: error).runModal()   // not an image, 32-bit floating point, or a zip that isn't one LI-COR scan: says why
+        }
+    }
+}
+
+/// The canvas with what floats over it: the inspector on the right, the gel switcher above, the status pill below.
+struct CanvasArea: View {
+    @Bindable var ws: Workspace
+    @ObservedObject var document: GelDocument
+
+    var body: some View {
+        ZStack {
+            CanvasView(workspace: ws, project: document.project, tool: ws.tool, selection: ws.selection,
+                       showGuides: ws.showGuides, enhanceView: ws.enhanceView, inspectorVisible: ws.inspectorVisible,
+                       zoomRequest: ws.zoomRequest, activeStrip: ws.activeStrip, stripSizes: ws.stripSizes, showsGel: ws.showsGel,
+                       figure: document.currentFigureID)
+            HStack(alignment: .top) {
+                Spacer()
+                if ws.inspectorVisible {
+                    Inspector(ws: ws, document: document)
+                        .padding(.trailing, 14).padding(.vertical, 14)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+            }
+            // with two gels or more: the figure or one gel on its own, centered above the canvas area
+            if !document.project.strips.isEmpty {
+                VStack {
+                    HStack {
+                        Spacer(minLength: 0)
+                        GelSwitcher(ws: ws, document: document)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.leading, 14)
+                    .padding(.trailing, ws.inspectorVisible ? 340 : 14)
+                    .padding(.top, 14)
+                    Spacer()
+                }
+            }
+            // centered under the canvas area, never under the inspector
+            VStack {
+                Spacer()
+                HStack {
+                    Spacer(minLength: 0)
+                    StatusPill(ws: ws, document: document, lanes: document.project.laneCount)
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 14)
+                .padding(.trailing, ws.inspectorVisible ? 340 : 14)
+                .padding(.bottom, 16)
+            }
         }
     }
 }
@@ -185,23 +254,34 @@ struct StrictBadge: View {
 /// with two gels or more. Choosing a gel makes it the chosen gel.
 struct GelSwitcher: View {
     @Bindable var ws: Workspace
+    /// Watched so the buttons follow gels added, removed or moved: they live in the document, which the workspace only passes through.
+    @ObservedObject var document: GelDocument
 
     var body: some View {
         // one glass pill like the other floating controls; with more gels than the width allows, the segments scroll sideways in it
         ViewThatFits(in: .horizontal) {
             segments
-            ScrollView(.horizontal, showsIndicators: false) { segments }
+            ScrollViewReader { scroller in
+                ScrollView(.horizontal, showsIndicators: false) { segments }
+                    .onChange(of: shownSegment, initial: true) { _, chosen in
+                        DispatchQueue.main.async { scroller.scrollTo(chosen) }   // once laid out; only as far as it takes to show it
+                    }
+            }
         }
         .padding(4)
         .panelGlass(in: Capsule())
-        .help("The stacked figure, or one gel on its own (double-click a gel to open it). Lane dividers are set on the gel marked lanes.")
+        .help(document.project.isSideBySide ? "The figure, or one gel on its own (double-click a gel to open it). Each gel has its own lane dividers."
+              : "The stacked figure, or one gel on its own (double-click a gel to open it). Lane dividers are set on the gel marked lanes.")
     }
+
+    /// The chosen segment: 0 is the figure, then the gels by their place.
+    private var shownSegment: Int { ws.showsGel ? ws.project.position(of: ws.activeStrip) + 1 : 0 }
 
     private var segments: some View {
         let order = ws.project.stackOrder
         // the chosen view filled with the accent colour
         return HStack(spacing: 2) {
-            segment(selected: !ws.showsGel, action: { ws.showFigure() }) { Text("Figure") }
+            segment(selected: !ws.showsGel, action: { ws.showFigure() }) { Text("Figure") }.id(0)
             ForEach(Array(order.enumerated()), id: \.offset) { n, k in
                 segment(selected: ws.showsGel && ws.activeStrip == k, action: { ws.showGel(k) }) {
                     HStack(spacing: 5) {
@@ -213,6 +293,7 @@ struct GelSwitcher: View {
                         }
                     }
                 }
+                .id(n + 1)
             }
         }
     }
@@ -248,13 +329,17 @@ struct AppCommands: Commands {
     @AppStorage(AppAppearance.key) private var appearance: AppAppearance = .dark
     private let keys = ShortcutStore.shared
 
+    /// The window has a project: enough to add a gel or a figure, or take one out, even while the first gel's image can't be read.
+    private var hasProject: Bool { ws?.menuFacts.hasImage == true }
+
     var body: some Commands {
         let _ = ImageOpener.shared.ready(newDocument)
+        let facts = ws?.menuFacts   // read here, so the menus follow the project (see `Workspace.MenuFacts`)
         CommandGroup(replacing: .appInfo) {
             // the standard About window (name, version and copyright from Info.plist, Credits.rtf under them),
             // without the build number in parentheses: "Version 0.1.1"
             Button("About GelScribe") { NSApp.orderFrontStandardAboutPanel(options: [.version: ""]) }
-            Button("Check for Updates…") { UpdateNotice.shared.checkNow() }
+            Button("Check for Updates…") { AppUpdates.shared.checkNow() }
         }
         CommandGroup(after: .newItem) {
             Button("New Gel with These Labels…") { newGelWithLabels() }
@@ -262,7 +347,21 @@ struct AppCommands: Commands {
                 .disabled(ws?.imageReady != true)
             Divider()
             Button("Add Gel…") { ws?.chooseGelImages() }   // more gels, or a cut membrane's other pieces, below
-                .disabled(ws?.imageReady != true)
+                .disabled(!hasProject)
+            Button("Add Overlay…") { ws?.showAddOverlay() }   // two gray scans of one membrane as one color gel
+                .disabled(ws?.imageReady != true || ws?.canAddOverlay != true)
+            Divider()
+            // more figures in this project, each with its own gels and labels
+            Button("New Figure…") { ws?.chooseNewFigureImage() }
+                .disabled(!hasProject)
+            Button("Duplicate Figure") { ws?.duplicateFigure() }
+                .disabled(!hasProject)
+            Button("Delete Figure") { ws?.deleteFigure() }
+                .disabled(!hasProject || (facts?.figures ?? 1) < 2)
+        }
+        CommandGroup(after: .importExport) {
+            Button("Export All Figures…") { ws?.chooseExportAll() }
+                .disabled(!hasProject)
         }
         CommandGroup(after: .pasteboard) {
             Divider()
@@ -282,12 +381,12 @@ struct AppCommands: Commands {
         }
         CommandMenu("Export") {
             Group {
-                Button("PDF…") { export(.pdf, "pdf") }.keyboardShortcut(keys.shortcut(.exportPDF))
-                Button("TIFF…") { export(.tiff, "tiff") }.keyboardShortcut(keys.shortcut(.exportTIFF))
-                Button("PNG…") { export(.png, "png") }.keyboardShortcut(keys.shortcut(.exportPNG))
-                Button("SVG…") { export(.svg, "svg") }.keyboardShortcut(keys.shortcut(.exportSVG))
+                Button(ws?.exportTitle("PDF") ?? "PDF…") { export(.pdf, "pdf") }.keyboardShortcut(keys.shortcut(.exportPDF))
+                Button(ws?.exportTitle("TIFF") ?? "TIFF…") { export(.tiff, "tiff") }.keyboardShortcut(keys.shortcut(.exportTIFF))
+                Button(ws?.exportTitle("PNG") ?? "PNG…") { export(.png, "png") }.keyboardShortcut(keys.shortcut(.exportPNG))
+                Button(ws?.exportTitle("SVG") ?? "SVG…") { export(.svg, "svg") }.keyboardShortcut(keys.shortcut(.exportSVG))
                 Divider()
-                Button("Copy Figure") { ws?.copyFigure() }.keyboardShortcut(keys.shortcut(.copyFigure))
+                Button(ws?.copyTitle ?? "Copy Figure") { ws?.copyFigure() }.keyboardShortcut(keys.shortcut(.copyFigure))
                 Divider()
                 Picker("PNG and TIFF Resolution", selection: Binding(get: { ws?.resampledExportDPI ?? 0 },
                                                                      set: { ws?.requestExportDPI($0 == 0 ? nil : $0) })) {
@@ -299,8 +398,8 @@ struct AppCommands: Commands {
         }
         CommandGroup(replacing: .help) {}   // GelScribe has no help book: no Help menu
         CommandMenu("Format") {
-            Button("Bigger Text") { ws?.bumpText(0.5) }.keyboardShortcut(keys.shortcut(.biggerText))
-            Button("Smaller Text") { ws?.bumpText(-0.5) }.keyboardShortcut(keys.shortcut(.smallerText))
+            Button("Bigger Text") { ws?.bumpText(0.5) }.keyboardShortcut(keys.shortcut(.biggerText)).disabled(!hasProject)
+            Button("Smaller Text") { ws?.bumpText(-0.5) }.keyboardShortcut(keys.shortcut(.smallerText)).disabled(!hasProject)
             Text("Acts on the selected label, or all text when none is selected")
             Divider()
             Toggle("Flip Horizontally", isOn: Binding(get: { ws?.isFlipped(leftRight: true) ?? false }, set: { _ in ws?.flipActive(leftRight: true) }))
@@ -311,6 +410,7 @@ struct AppCommands: Commands {
         CommandMenu("Tools") {
             ForEach(Tool.allCases) { t in
                 Button("\(t.title)    \(keys.toolKey(t))") { ws?.tool = t }
+                    .disabled(!hasProject)
             }
             Divider()
             Toggle("Snap to Band Centers", isOn: Binding(get: { ws?.snapping ?? true }, set: { ws?.snapping = $0 }))
@@ -324,15 +424,19 @@ struct AppCommands: Commands {
             }
         }
         CommandGroup(after: .toolbar) {
-            Button("Zoom to Fit") { ws?.zoomRequest = .fit }.keyboardShortcut(keys.shortcut(.zoomFit))
-            Button("Actual Pixels") { ws?.zoomRequest = .actual }.keyboardShortcut(keys.shortcut(.zoomActual))
-            Button("Zoom In") { ws?.zoomRequest = .zoomIn }.keyboardShortcut(keys.shortcut(.zoomIn))
-            Button("Zoom Out") { ws?.zoomRequest = .zoomOut }.keyboardShortcut(keys.shortcut(.zoomOut))
+            Button("Zoom to Fit") { ws?.zoomRequest = .fit }.keyboardShortcut(keys.shortcut(.zoomFit)).disabled(!hasProject)
+            Button("Actual Pixels") { ws?.zoomRequest = .actual }.keyboardShortcut(keys.shortcut(.zoomActual)).disabled(!hasProject)
+            Button("Zoom In") { ws?.zoomRequest = .zoomIn }.keyboardShortcut(keys.shortcut(.zoomIn)).disabled(!hasProject)
+            Button("Zoom Out") { ws?.zoomRequest = .zoomOut }.keyboardShortcut(keys.shortcut(.zoomOut)).disabled(!hasProject)
             Divider()
             Button((ws?.showGuides ?? true) ? "Hide Guides" : "Show Guides") { ws?.showGuides.toggle() }
                 .keyboardShortcut(keys.shortcut(.toggleGuides))
+                .disabled(!hasProject)
             Button((ws?.inspectorVisible ?? true) ? "Hide Inspector" : "Show Inspector") { ws?.inspectorVisible.toggle() }
                 .keyboardShortcut(keys.shortcut(.toggleInspector))
+            Button((ws?.showsFigureBrowser ?? false) ? "Hide Figures" : "Show Figures") { ws?.showsFigureBrowser.toggle() }
+                .keyboardShortcut(keys.shortcut(.toggleFigures))
+                .disabled(!hasProject)
             Divider()
             Picker("Appearance", selection: Binding(get: { appearance }, set: { appearance = $0; AppAppearance.apply($0) })) {
                 ForEach(AppAppearance.allCases) { Text($0.title).tag($0) }
@@ -343,14 +447,14 @@ struct AppCommands: Commands {
     /// Resolutions offered for PNG/TIFF besides native (one equal to native is native), plus one set elsewhere
     /// (e.g. the command line).
     private var resolutions: [Double] {
-        let native = ws?.layout.map(FigureRenderer.nativeDPI)
+        let native = ws?.exportLayout.map(FigureRenderer.nativeDPI)
         var r = [300.0, 600, 1200].filter { d in native.map { abs(d - $0) > 0.5 } ?? true }
         if let d = ws?.resampledExportDPI, !r.contains(d) { r.append(d); r.sort() }
         return r
     }
 
     private var nativeResolutionTitle: String {
-        guard let l = ws?.layout else { return "Native (gel pixels 1:1)" }
+        guard let l = ws?.exportLayout else { return "Native (gel pixels 1:1)" }   // the gel on view's own, when one is
         return "Native, \(Int(FigureRenderer.nativeDPI(l).rounded())) dpi (gel pixels 1:1)"
     }
 
@@ -363,7 +467,7 @@ struct AppCommands: Commands {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             let pkg = try ws.packageForNewGel(imageURL: url)
-            newDocument { GelDocument(package: pkg) }
+            newDocument { GelDocument(package: pkg, openedFrom: url) }
         } catch {
             NSAlert(error: error).runModal()
         }
@@ -371,15 +475,13 @@ struct AppCommands: Commands {
 
     private func export(_ type: UTType, _ ext: String) {
         guard let ws else { return }
-        let p = ws.project
-        let base = ((p.title?.isEmpty == false ? p.title! : p.image) as NSString).deletingPathExtension
-        ws.export(type, suggestedName: base + "." + ext)
+        ws.export(type, suggestedName: ws.exportBaseName + "." + ext)
     }
 }
 
 // MARK: - launch options (testing hooks)
 
-/// `--tool lanes|ladder|names|crop|select`, `--tab …`, `--gel N [--gel-view]`, `--auto-align`, `--inspector-scroll Y`,
+/// `--tool lanes|ladder|names|measure|crop|select`, `--tab …`, `--gel N [--gel-view]`, `--auto-align`, `--inspector-scroll Y`,
 /// `--hide-guides`, `--edit tick:N|name:N|label:TEXT`, `--settings [shortcuts|llm]`, `--snapshot PATH [--quit]`: testing hooks
 /// (the snapshot renders the window to a PNG after launch; `--gel` chooses the gel the Figure tab acts on, counted from the
 /// top, and `--gel-view` shows it on its own; `--auto-align` clicks Auto-align for the chosen gel once the images are in;

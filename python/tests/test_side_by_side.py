@@ -252,22 +252,41 @@ def test_the_arrangement_switch_is_undoable_and_sizes_the_gels(app, tmp_path):
     close(w)
 
 
-def test_the_lane_tool_is_off_in_the_figure_and_works_in_each_gels_own_view(side):
+def test_the_lane_tool_places_each_gels_dividers_in_the_figure_and_in_its_own_view(side):
     ws = side.ws
     ws.set_tool("lanes")
-    assert ws.tool == "select" and ws.tool_note and "each gel's own view" in ws.tool_note
-    ws.show_gel(1)
-    ws.set_tool("lanes")
-    assert ws.tool == "lanes" and ws.lane_gel == 1
+    assert ws.tool == "lanes" and not ws.shows_gel   # the figure keeps the Lane tool
     n = len(ws.project.strips[0].lanes.dividers)
     main = len(ws.project.lanes.dividers)
-    # a click between lanes on gel 2's own view adds a divider to gel 2, not to the gel with the lanes
+    q = ws.stack.piece(1)
+    gx = ws.project.strips[0].lanes.centers[0]   # mid-lane on gel 2, away from its dividers
+    gy = (q.source_top + q.source_bottom) / 2
+
+    def at(x, y):
+        v = side.canvas.px_view(*q.to_figure(x, y))
+        return QPoint(round(v.x()), round(v.y()))
+    # a click on gel 2 in the figure chooses it and adds a divider to gel 2, in its own pixels, not to the gel with the lanes
+    click(side, at(gx, gy))
+    dividers = ws.project.strips[0].lanes.dividers
+    assert ws.active_strip == 1 and len(dividers) == n + 1 and len(ws.project.lanes.dividers) == main
+    new = min(dividers, key=lambda d: abs(d.x_top - gx))
+    assert abs(new.x_top - gx) <= 3
+    # dragged there, in gel 2's pixels
+    drag(side, at(new.x_top, gy), at(new.x_top + 8, gy))
+    assert any(abs(d.x_top - (gx + 8)) <= 3 for d in ws.project.strips[0].lanes.dividers)
+    # Alt-click deletes it
+    moved = min(ws.project.strips[0].lanes.dividers, key=lambda d: abs(d.x_top - (gx + 8)))
+    click(side, at(moved.x_top, gy), Qt.KeyboardModifier.AltModifier)
+    assert len(ws.project.strips[0].lanes.dividers) == n and len(ws.project.lanes.dividers) == main
+    # gel 2's own view works as before
+    ws.show_gel(1)
+    assert ws.tool == "lanes" and ws.lane_gel == 1
     p = side.canvas.to_view(100, 120)
     click(side, QPoint(round(p.x()), round(p.y())))
     assert len(ws.project.strips[0].lanes.dividers) == n + 1 and len(ws.project.lanes.dividers) == main
     assert ws.project.lane_count == 6 and list(ws.project.lane_numbers(1)) == [4, 5, 6]
     ws.show_figure()
-    assert ws.tool == "select"   # the figure has no dividers to set
+    assert ws.tool == "lanes"
 
 
 def test_each_gel_shows_its_own_dividers_numbered_across_and_the_labels_use_the_same_numbers(side):
@@ -331,10 +350,10 @@ def test_the_gels_section_offers_the_arrangement_and_vertical_fields(side):
     ws = side.ws
     ws.choose_gel(1)
     settle()
-    from gelscribe.app.inspector import GelsSection
+    from gelscribe.app.figure_panel import GelsSection
     sec = ins.findChild(GelsSection)
     sec.refresh()
-    assert sec.shift_label.text() == "Shift up/down" and sec.back.text() == "↑"
+    assert sec.shift_label.toolTip() == "Up and down" and sec.back.text() == "↑"
     assert sec.arrangement.buttons["side_by_side"].isChecked()
     sec.arrangement.chosen.emit("top_to_bottom")
     settle()

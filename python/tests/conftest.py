@@ -22,3 +22,13 @@ def private_settings(tmp_path_factory):
     ladders.user_path = lambda: d / "ladders.json"
     yield d
     ladders.user_path = old
+
+
+@pytest.fixture(scope="session", autouse=True)
+def full_qt_application():
+    """One QApplication for the whole run: the command-line tests would start a QGuiApplication, and a process can have only one
+    of the two, so the app tests after them would fail."""
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication(["gelscribe"])
+    yield app
+    app.clipboard().clear()   # a copied figure left there is freed after Python has ended, which crashes on the way out

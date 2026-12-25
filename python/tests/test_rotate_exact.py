@@ -1,4 +1,6 @@
-"""The rotation is done in bands on every core, colour in one pass; it must give exactly what the one-channel-at-a-time version did."""
+"""The rotation is done in bands on every core, colour in one pass; it must give exactly what one channel at a time gives."""
+import math
+
 import numpy as np
 import pytest
 
@@ -14,8 +16,8 @@ def reference(img, degrees, fill):
         fills = np.broadcast_to(np.asarray(fill, dtype=np.float32), (img.shape[2],))
         return np.stack([reference(img[..., c], degrees, float(fills[c])) for c in range(img.shape[2])], axis=-1)
     h, w = img.shape
-    t = np.float32(np.radians(degrees))
-    c, s = np.float32(np.cos(t)), np.float32(np.sin(t))
+    t = degrees * math.pi / 180   # the angle in double precision, the rest in single, as the Mac app does it
+    c, s = np.float32(math.cos(t)), np.float32(math.sin(t))
     cx, cy = np.float32((w - 1) / 2), np.float32((h - 1) / 2)
     ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
     dx, dy = xs - cx, ys - cy
@@ -25,7 +27,7 @@ def reference(img, degrees, fill):
     ok = (x0 >= 0) & (y0 >= 0) & (x0 < w - 1) & (y0 < h - 1)
     out = np.full(img.shape, fill, dtype=np.float32)
     x0o, y0o = x0[ok], y0[ok]
-    fx, fy = sx[ok] - x0o, sy[ok] - y0o
+    fx, fy = sx[ok] - x0o.astype(np.float32), sy[ok] - y0o.astype(np.float32)
     top = img[y0o, x0o] * (1 - fx) + img[y0o, x0o + 1] * fx
     bot = img[y0o + 1, x0o] * (1 - fx) + img[y0o + 1, x0o + 1] * fx
     out[ok] = top * (1 - fy) + bot * fy

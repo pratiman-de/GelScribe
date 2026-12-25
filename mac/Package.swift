@@ -1,10 +1,12 @@
 // swift-tools-version:6.2
 import PackageDescription
 
-// Builds with Xcode 27 (Swift 6.4); runs on macOS 26 and later. No external dependencies.
+// Builds with Xcode 27 (Swift 6.4); runs on macOS 26 and later. The app uses Sparkle to update itself; everything else, the
+// command-line tool included, has no external dependencies.
 let package = Package(
     name: "GelScribe",
     platforms: [.macOS("26.0")],
+    dependencies: [.package(url: "https://github.com/sparkle-project/Sparkle", from: "2.11.1")],
     targets: [
         // Image loading, lane/band detection, figure layout and PDF/PNG/SVG rendering.
         // Shared by the app and the CLI so both produce identical figures.
@@ -17,8 +19,10 @@ let package = Package(
         .executableTarget(name: "gelscribe", dependencies: ["GelKit", "GelMCP", "GelService"]),
         .executableTarget(
             name: "GelScribeApp",
-            dependencies: ["GelKit", "GelMCP", "GelService"],
-            swiftSettings: [.defaultIsolation(MainActor.self)]
+            dependencies: ["GelKit", "GelMCP", "GelService", .product(name: "Sparkle", package: "Sparkle")],
+            swiftSettings: [.defaultIsolation(MainActor.self)],
+            // make-app.sh puts Sparkle.framework there
+            linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]
         ),
         .testTarget(name: "GelKitTests", dependencies: ["GelKit"], path: "Tests/GelKitTests"),
         // The MCP transports and the LLM tools (the tools run over files on disk here).

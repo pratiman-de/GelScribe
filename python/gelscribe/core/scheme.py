@@ -54,12 +54,19 @@ class LabelScheme:
         return LabelScheme(copy.deepcopy(p.rows), p.title, annotations, ladder, style,
                            copy.deepcopy(p.lanes) if positions else None, copy.deepcopy(p.crop) if positions else None)
 
-    def apply(self, p: GelProject, w: int, h: int) -> None:
+    def apply(self, p: GelProject, w: int, h: int) -> int:
         """Replaces the naming scheme of p. Its image, strict setting, pixel adjustments and export resolution are never
-        touched, and nor are the ticks and names it has on its other gels."""
+        touched, and nor are the ticks and names it has on its other gels. Names keep their rows, moved inside the image (h).
+        Returns how many names came over at rows of another gel (a scheme without positions), for a caller to say
+        (edit_notes.carried_note)."""
         style = copy.deepcopy(self.style)
         ladder = copy.deepcopy(self.ladder)
         mine = _lanes_gel_only(copy.deepcopy(self.annotations), style, ladder)   # no other project's gel numbers come in
+        last = float(max(h, 1))
+        for a in mine:
+            a.y = min(max(a.y, 0.0), last)
+            if a.y2 is not None:
+                a.y2 = min(max(a.y2, 0.0), last)
         others = [i for i, a in enumerate(p.annotations) if a.strip is not None]
         old_sizes = {k: v for k, v in p.style.text_sizes.items() if k.startswith("name.")}
         dpi = p.style.export_dpi
@@ -86,6 +93,7 @@ class LabelScheme:
         if self.crop is not None:
             p.crop = self.crop.normalized(w, h)
         p.sync_lane_centers(w, h)
+        return 0 if self.lanes is not None else len(mine)
 
     def dumps(self) -> str:
         d = {"rows": [r.to_json() for r in self.rows], "annotations": [a.to_json() for a in self.annotations],

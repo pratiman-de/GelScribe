@@ -14,6 +14,7 @@ import copy
 import json
 import math
 import re
+import uuid
 from dataclasses import dataclass, field
 from typing import Callable, NamedTuple, Optional
 
@@ -71,6 +72,51 @@ def _text(v, what: str, default: str = "") -> str:
 
 def _opt_text(v, what: str) -> Optional[str]:
     return None if v is None else _text(v, what)
+
+
+def clean_text(t: Optional[str], line_break: str = "\n") -> Optional[str]:
+    """Without the control characters no figure can show and no XML file can hold (a null, say). Tabs, line feeds and carriage
+    returns stay; the other line breaks programs put in text (U+000B from Office, U+000C, U+0085, U+2028, U+2029) become
+    line_break."""
+    if not t or all(" " <= c < "\x7f" for c in t):
+        return t
+    out = []
+    for c in t:
+        if c in "\x0b\x0c\x85\u2028\u2029":
+            out.append(line_break)
+        elif not ((c < " " and c not in "\t\n\r") or "\x7f" <= c <= "\x9f"):
+            out.append(c)
+    return "".join(out)
+
+
+def clean_figure_name(name) -> Optional[str]:
+    """A figure name as kept: one line, spaces trimmed, at most 200 characters; None when nothing is left (the default name)."""
+    if not isinstance(name, str):
+        return None
+    one = " ".join(clean_text(name, " ").splitlines()).strip(" \t")
+    return one[:200] or None
+
+
+def _file_name(v) -> Optional[str]:
+    """A file name kept leniently: anything that isn't text, or is empty, is none."""
+    return v if isinstance(v, str) and v else None
+
+
+def _writable(v):
+    """A JSON value as it can be written back: a number that isn't one becomes null."""
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    if isinstance(v, list):
+        return [_writable(x) for x in v]
+    if isinstance(v, dict):
+        return {k: _writable(x) for k, x in v.items()}
+    return v
+
+
+def _unknown_keys(d: dict, known: frozenset) -> dict:
+    """The keys of a project file (or of one of its gels) that this version doesn't know, written by a newer one or by hand. They
+    are kept through loading and saving, so an older version never drops what a newer one added."""
+    return {k: _writable(v) for k, v in d.items() if k not in known}
 
 
 FLIPS = ("none", "horizontal", "vertical", "both")
@@ -246,6 +292,70 @@ class ValueScale:
 
 
 @dataclass
+class ChannelLevels:
+    """One colour channel's display range, on the 0…1 scale of the source's full range like DisplaySettings.black and white."""
+    black: float
+    white: float
+    #: this channel is drawn the other way round, on top of the gel's own invert (JSON "invert": true, left out when false): an
+    #: overlay of a scan with dark bands on light, so that its bands are bright in their colour (see overlay.add_overlay)
+    invert: bool = False
+
+    def to_json(self):
+        d = {"black": self.black, "white": self.white}
+        if self.invert:
+            d["invert"] = True
+        return d
+
+    @staticmethod
+    def from_json(d) -> Optional["ChannelLevels"]:
+        """None for anything that isn't an object with a number for black and for white (a channel that is left out uses the
+        shared range). Numbers that aren't finite are left out here too, as sanitize would."""
+        if not isinstance(d, dict):
+            return None
+        b, w = d.get("black"), d.get("white")
+        for v in (b, w):
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return None
+        try:
+            b, w = float(b), float(w)
+        except OverflowError:
+            return None
+        return ChannelLevels(b, w, d.get("invert") is True) if math.isfinite(b) and math.isfinite(w) else None
+
+
+@dataclass
+class DisplayChannels:
+    """The colour channels that have their own display range (JSON "channels": {"red": {"black": …, "white": …}, …})."""
+    red: Optional[ChannelLevels] = None
+    green: Optional[ChannelLevels] = None
+    blue: Optional[ChannelLevels] = None
+
+    @property
+    def is_empty(self) -> bool:
+        """No channel has its own range: the colour gel is mapped as it always was."""
+        return self.red is None and self.green is None and self.blue is None
+
+    def to_json(self):
+        return {k: v.to_json() for k, v in (("red", self.red), ("green", self.green), ("blue", self.blue)) if v is not None}
+
+    @staticmethod
+    def from_json(d) -> "DisplayChannels":
+        """Anything that can't be read is no channel levels, and an entry that can't be read is left out, never a project that
+        won't open."""
+        if not isinstance(d, dict):
+            return DisplayChannels()
+        return DisplayChannels(ChannelLevels.from_json(d.get("red")), ChannelLevels.from_json(d.get("green")),
+                               ChannelLevels.from_json(d.get("blue")))
+
+    def sanitize(self) -> None:
+        def sane(l: Optional[ChannelLevels]) -> Optional[ChannelLevels]:
+            if l is None or not (math.isfinite(l.black) and math.isfinite(l.white)):
+                return None
+            return ChannelLevels(min(max(l.black, -10), 10), min(max(l.white, -10), 10), l.invert)
+        self.red, self.green, self.blue = sane(self.red), sane(self.green), sane(self.blue)
+
+
+@dataclass
 class DisplaySettings:
     """How pixel values map to gray on screen and (Strict off) in exports. Levels are on the 0…1 scale of the
     source's full range. In Strict mode they change the screen only, like ImageJ's display range before Apply."""
@@ -255,10 +365,14 @@ class DisplaySettings:
     invert: bool = False
     #: bands darker than background (stained gels, inverted fluorescence); used for snapping only
     bands_dark: bool = True
+    #: a colour gel's own black and white for each of its channels (JSON "channels", left out when no channel has its own). A
+    #: channel without an entry uses black and white; gamma and invert are shared. Gray gels ignore it.
+    channels: DisplayChannels = field(default_factory=DisplayChannels)
 
     @property
     def is_identity(self) -> bool:
-        return self.black == 0 and self.white == 1 and self.gamma == 1 and not self.invert
+        # a channel's own range is a change
+        return self.black == 0 and self.white == 1 and self.gamma == 1 and not self.invert and self.channels.is_empty
 
     def range_in(self, s: ValueScale) -> tuple[float, float]:
         """The display range in the file's own numbers, as ImageJ shows it."""
@@ -298,17 +412,21 @@ class DisplaySettings:
         self.black = _clamp(self.black, -10, 10, 0.0)
         self.white = _clamp(self.white, -10, 10, 1.0)
         self.gamma = _clamp(self.gamma, 0.01, 100, 1.0)
+        self.channels.sanitize()
 
     def to_json(self):
-        return {"black": self.black, "white": self.white, "gamma": self.gamma, "invert": self.invert,
-                "bands_dark": self.bands_dark}
+        d = {"black": self.black, "white": self.white, "gamma": self.gamma, "invert": self.invert,
+             "bands_dark": self.bands_dark}
+        if not self.channels.is_empty:
+            d["channels"] = self.channels.to_json()
+        return d
 
     @staticmethod
     def from_json(d, what: str = "display") -> "DisplaySettings":
         d = _obj(d, what)
         return DisplaySettings(_num(d.get("black"), f"{what}.black", 0.0), _num(d.get("white"), f"{what}.white", 1.0),
                                _num(d.get("gamma"), f"{what}.gamma", 1.0), _flag(d.get("invert"), f"{what}.invert", False),
-                               _flag(d.get("bands_dark"), f"{what}.bands_dark", True))
+                               _flag(d.get("bands_dark"), f"{what}.bands_dark", True), DisplayChannels.from_json(d.get("channels")))
 
 
 # ---------------------------------------------------------------------------------------------------- lanes
@@ -468,7 +586,10 @@ class LabelRow:
 
     def sanitize(self) -> None:
         self.rotation = LabelRow.clamped_angle(self.rotation)
+        self.name = clean_text(self.name)
+        self.labels = [clean_text(t) for t in self.labels]
         for g in self.groups:
+            g.text = clean_text(g.text)
             g.lanes = [min(max(x, 1), Sane.lanes) for x in g.lanes]
 
     def to_json(self):
@@ -514,6 +635,8 @@ class LadderBand:
     #: the stacked gel this tick is on (its number in GelProject.strips), with y in that gel's own pixels; None = the
     #: gel with the lanes
     strip: Optional[int] = None
+    #: tells this tick from the others through an edit (never written to the file)
+    uid: str = field(default_factory=lambda: uuid.uuid4().hex, compare=False, repr=False)
 
     def sanitized(self, strips: int) -> Optional["LadderBand"]:
         """None when the tick can't be kept: its row isn't a position, or it belongs to a gel the project doesn't have."""
@@ -521,6 +644,7 @@ class LadderBand:
             return None
         if self.size is not None and not _is_size(self.size):
             self.size, self.auto = None, False
+        self.note = clean_text(self.note)
         return self
 
     def to_json(self):
@@ -609,6 +733,7 @@ class Ladder:
 
     def sanitize(self, strips: int) -> None:
         self.lane = min(max(self.lane, 1), Sane.lanes)
+        self.name, self.system, self.unit = clean_text(self.name, " "), clean_text(self.system, " "), clean_text(self.unit)
         if self.sizes is not None:
             self.sizes = [s for s in self.sizes if _is_size(s)]
         self.bands = [b for b in (b.sanitized(strips) for b in self.bands) if b is not None]
@@ -675,6 +800,7 @@ class BandAnnotation:
             return None
         if self.y2 is not None and not _is_coordinate(self.y2):
             self.y2 = None
+        self.text, self.note = clean_text(self.text), clean_text(self.note)
         return self
 
     def to_json(self):
@@ -821,6 +947,7 @@ class FigureStyle:
 
     def sanitize(self) -> None:
         d = FigureStyle()
+        self.font = clean_text(self.font, " ")
         if not self.font:
             self.font = d.font
         self.size = _clamp(self.size, 1, 200, d.size)
@@ -954,6 +1081,16 @@ class GelStrip:
     #: how its pixels are mirrored, as shown, after its quarter turns: "none", "horizontal", "vertical" or "both"
     #: (JSON "flip", left out when none)
     flip: str = "none"
+    #: set on a gel GelScribe made itself from two gray scans (GelPackage.add_overlay): which files went into its red and green
+    #: channels (JSON "overlay", left out for any other gel). Information only: the gel has its own file
+    overlay: Optional["OverlaySource"] = None
+    #: this gel is the other channel of the same scan as the gel whose image is this file (JSON "same_scan_as", left out when there
+    #: is none): two gray scans of one membrane on one pixel grid, linked pixel for pixel (see links.py)
+    same_scan_as: Optional[str] = None
+    #: keys of this gel in the file that this version doesn't know, written back as they were
+    extra: dict = field(default_factory=dict)
+    #: tells this gel from the others through an edit that adds, removes or reorders gels (never written to the file)
+    uid: str = field(default_factory=lambda: uuid.uuid4().hex, compare=False, repr=False)
 
     def side_columns(self, width: int) -> tuple[float, float]:
         """Kept columns side by side: its own, whole pixels inside the image (width wide), the whole width where none are set."""
@@ -1046,7 +1183,11 @@ class GelStrip:
             d["strict"] = self.strict
         if self.lanes is not None:
             d["lanes"] = self.lanes.to_json()
-        return d
+        if self.overlay is not None:
+            d["overlay"] = self.overlay.to_json()
+        if self.same_scan_as is not None:
+            d["same_scan_as"] = self.same_scan_as
+        return {**self.extra, **d}
 
     @staticmethod
     def from_json(d, what: str = "strip") -> "GelStrip":
@@ -1062,7 +1203,144 @@ class GelStrip:
                         _num(d.get("shift"), f"{what}.shift", 0.0), _num(d.get("scale"), f"{what}.scale", 1.0),
                         _flag(d.get("own_ladder"), f"{what}.own_ladder", False), _opt_flag(d.get("strict"), f"{what}.strict"),
                         None if d.get("lanes") is None else Lanes.from_json(d.get("lanes"), f"{what}.lanes"),
-                        _flip(d.get("flip")))
+                        _flip(d.get("flip")), OverlaySource.from_json(d.get("overlay")), _file_name(d.get("same_scan_as")),
+                        _unknown_keys(d, GelStrip.KEYS))
+
+
+#: every key a gel can have in the file
+GelStrip.KEYS = frozenset(("image", "image_sha256", "turn", "flip", "rotate_deg", "display", "top", "bottom", "left", "right", "shift",
+                           "scale", "own_ladder", "strict", "lanes", "overlay", "same_scan_as"))
+
+
+@dataclass
+class OverlaySource:
+    """Where an overlay gel's two channels came from: the file names the two gels had in the project and the SHA-256 of each."""
+    red: str
+    green: str
+    red_sha256: Optional[str] = None
+    green_sha256: Optional[str] = None
+    #: the overlay and the two gels share their crop, rotation, turn, flip and ladder ticks (JSON "linked", left out when false)
+    linked: bool = False
+
+    def to_json(self):
+        d = {"red": self.red, "green": self.green}
+        if self.red_sha256 is not None:
+            d["red_sha256"] = self.red_sha256
+        if self.green_sha256 is not None:
+            d["green_sha256"] = self.green_sha256
+        if self.linked:
+            d["linked"] = True
+        return d
+
+    @staticmethod
+    def from_json(d) -> Optional["OverlaySource"]:
+        """A record that can't be read is none, never a project that won't open."""
+        if not isinstance(d, dict) or not isinstance(d.get("red"), str) or not isinstance(d.get("green"), str):
+            return None
+        def sha(v):
+            return v if isinstance(v, str) else None
+        return OverlaySource(d["red"], d["green"], sha(d.get("red_sha256")), sha(d.get("green_sha256")),
+                             d.get("linked") is True)
+
+    def sentence(self, gel: int, file_names: bool = True) -> str:
+        """The sentence the export note and verify give an overlay gel (gel N counted from the top)."""
+        def scan(name: str, sha: Optional[str]) -> str:
+            return name if file_names else (f"the scan with sha256 {sha}" if sha else "a gray scan")
+        return (f"Gel {gel} was made by GelScribe from {scan(self.red, self.red_sha256)} (red) and "
+                f"{scan(self.green, self.green_sha256)} (green), their levels unchanged.")
+
+
+# ---------------------------------------------------------------------------------------------------- measuring
+
+
+BOX_BACKGROUNDS = ("border", "none")
+
+
+def _is_sane_box(r: PixelRect) -> bool:
+    return all(math.isfinite(v) and abs(v) < 1e7 for v in (r.x0, r.y0, r.x1, r.y1)) and r.x1 > r.x0 and r.y1 > r.y0
+
+
+@dataclass
+class BandBox:
+    """A box around one band, in the pixels of its gel as shown (turned and flipped, and rotated when Strict is off)."""
+    #: x1 and y1 are one past the last column and row. Whole pixels when drawn or found; a rotation may leave fractions, so a
+    #: box goes with its band through any number of steps. `pixels` is what is measured
+    rect: PixelRect
+    #: the gel (strip number, 1-based) the box is on; None = the gel with the lanes
+    strip: Optional[int] = None
+    name: Optional[str] = None
+    #: "found" (band detection) or "model" while nobody has moved the box; None = drawn or adjusted by hand
+    source: Optional[str] = None
+    #: a loading control: the other boxes in its lane are divided by it (JSON "loading_control", only there when true)
+    is_loading: bool = False
+
+    @property
+    def pixels(self) -> PixelRect:
+        """The whole pixels measured: the box's corner rounded, its width and height kept, so a box never changes size by where
+        it lies. (Up at a half, whatever its sign, so moving a box by whole pixels moves its pixels by as much.)"""
+        r = self.rect
+        x0, y0 = float(math.floor(r.x0 + 0.5)), float(math.floor(r.y0 + 0.5))
+        return PixelRect(x0, y0, x0 + sround(r.x1 - r.x0), y0 + sround(r.y1 - r.y0))
+
+    def to_json(self):
+        d = {"box": self.rect.to_json()}
+        if self.strip is not None:
+            d["strip"] = self.strip
+        if self.name is not None:
+            d["name"] = self.name
+        if self.source is not None:
+            d["source"] = self.source
+        if self.is_loading:
+            d["loading_control"] = True
+        return d
+
+    @staticmethod
+    def from_json(d, what: str = "box") -> "BandBox":
+        d = _item(d, what)
+        strip = d.get("strip")
+        return BandBox(PixelRect.from_json(d.get("box"), f"{what}.box"), None if strip is None else _int(strip, f"{what}.strip"),
+                       _opt_text(d.get("name"), f"{what}.name"), _opt_text(d.get("source"), f"{what}.source"),
+                       d.get("loading_control") is True)
+
+
+@dataclass
+class Measurements:
+    """The project's band boxes and how they are measured (JSON "measurements", left out while it is the default)."""
+    boxes: list[BandBox] = field(default_factory=list)
+    #: "border" (the median of a ring `border` pixels wide around the box) or "none"
+    background: str = "border"
+    #: border width in pixels, 1 to 20
+    border: int = 3
+
+    @property
+    def is_default(self) -> bool:
+        return not self.boxes and self.background == "border" and self.border == 3
+
+    @property
+    def method(self) -> str:
+        """What the numbers were taken off, for the CSV."""
+        return f"median of a {self.border} px border" if self.background == "border" else "none"
+
+    def to_json(self):
+        return {"boxes": [b.to_json() for b in self.boxes], "background": self.background, "border": self.border}
+
+    @staticmethod
+    def from_json(d) -> "Measurements":
+        """As the Mac reads it: whatever can't be read gives the default for that part (one unreadable box loses the list,
+        as on the Mac), a box that isn't a box is dropped, and the border is kept within 1 to 20."""
+        if not isinstance(d, dict):
+            return Measurements()
+        try:
+            boxes = [BandBox.from_json(b) for b in _list(d.get("boxes"), "boxes")]
+        except ValueError:
+            boxes = []
+        bg = d.get("background")
+        try:
+            border = _int(d.get("border"), "border", 3)
+        except ValueError:
+            border = 3
+        return Measurements([b for b in boxes if _is_sane_box(b.rect)],
+                            bg if isinstance(bg, str) and bg in BOX_BACKGROUNDS else "border", min(20, max(1, border)))
 
 
 # ---------------------------------------------------------------------------------------------------- project
@@ -1123,6 +1401,16 @@ class GelProject:
     #: whether exported files name each gel's image file in their notes and metadata (False leaves the names out, as they can
     #: identify samples or people; the SHA-256 fingerprints stay either way). Absent in the file means True.
     export_file_names: bool = True
+    #: band boxes to measure and how (never part of the figure)
+    measure: Measurements = field(default_factory=Measurements)
+    #: the figure's name in a project with several figures (JSON "figure_name", left out when there is none): see
+    #: FigureSet.name. Never part of the figure itself
+    figure_name: Optional[str] = None
+    #: the gel with the lanes is the other channel of the same scan as the gel whose image is this file (see
+    #: GelStrip.same_scan_as). Set on the gel whose switch was turned on
+    same_scan_as: Optional[str] = None
+    #: top-level keys of the file this version doesn't know, written back as they were
+    extra: dict = field(default_factory=dict)
 
     def copy(self) -> "GelProject":
         return copy.deepcopy(self)
@@ -1164,6 +1452,13 @@ class GelProject:
             return m
         return strip - 1 if strip - 1 < m else strip
 
+    def overlay_sentence(self, k: int, file_names: bool = True) -> Optional[str]:
+        """The sentence the export note and verify give an overlay gel (strip k), None for any other gel. file_names False
+        names the two scans by their SHA-256 instead."""
+        if not 1 <= k <= len(self.strips) or self.strips[k - 1].overlay is None:
+            return None
+        return self.strips[k - 1].overlay.sentence(self.position_of(k) + 1, file_names)
+
     def stack_key(self, strip: Optional[int], y: float) -> tuple[int, float]:
         """Sort key for a mark at y in its own gel: top to bottom through the stack."""
         return self.position_of(strip), y
@@ -1178,9 +1473,14 @@ class GelProject:
     # -- ladder groups: the gels that share one ladder
 
     def has_own_ladder(self, strip: Optional[int]) -> bool:
-        """Whether gel strip (None = the one with the lanes) is marked as having its own ladder."""
-        if self.is_side_by_side:
-            return True   # every gel next to another has a ladder of its own
+        """Whether gel strip (None = the one with the lanes) has its own ladder: it is marked so, sits next to other gels, or is
+        linked (linked gels show one and the same ladder, so each one's sizes start from the top of the list)."""
+        from . import links   # (it uses this module)
+        return self._own_ladder(strip, links.linked_gels(self))
+
+    def _own_ladder(self, strip: Optional[int], linked: set) -> bool:
+        if self.is_side_by_side or (strip or 0) in linked:
+            return True
         if strip is None:
             return self.own_ladder
         return 1 <= strip <= len(self.strips) and self.strips[strip - 1].own_ladder
@@ -1188,9 +1488,10 @@ class GelProject:
     def _group_by_position(self) -> list[int]:
         """For each place in the stack (from the top), the number of the ladder group it belongs to. The top gel starts
         the first group and every gel with its own ladder starts another; the gels in between carry its sizes on."""
-        out, g = [], -1
+        from . import links
+        out, g, linked = [], -1, links.linked_gels(self)
         for i, s in enumerate(self.stack_order):
-            if i == 0 or self.has_own_ladder(s):
+            if i == 0 or self._own_ladder(s, linked):
                 g += 1
             out.append(g)
         return out
@@ -1198,9 +1499,11 @@ class GelProject:
     @property
     def ladder_groups(self) -> list[list[Optional[int]]]:
         """The gels top to bottom, split into the groups that share one ladder."""
+        from . import links
         groups: list[list[Optional[int]]] = []
+        linked = links.linked_gels(self)
         for i, s in enumerate(self.stack_order):
-            if i == 0 or self.has_own_ladder(s):
+            if i == 0 or self._own_ladder(s, linked):
                 groups.append([s])
             else:
                 groups[-1].append(s)
@@ -1242,6 +1545,10 @@ class GelProject:
         if self.ladder is None:
             return []
         return self.ladder.warnings_for(self.position_of, self.ladder_group_of, self.is_in_figure)
+
+    def working_size(self, width: int, height: int) -> tuple[int, int]:
+        """The size of the lanes gel's working image, from its file's: turned by its quarter turns."""
+        return (height, width) if self.turn % 2 else (width, height)
 
     def figure_rows(self, strip: Optional[int], width: int, height: int) -> tuple[float, float]:
         """The rows gel strip shows in the figure, in that gel's own pixels. width x height: that gel's working image.
@@ -1434,12 +1741,15 @@ class GelProject:
         return (f"lane {n} is on gel {self.position_of(s[0]) + 1}; this tool reads the gel with the lanes "
                 f"(lanes {r.start} to {r.stop - 1})")
 
-    def is_ladder_label_gel(self, gel: Optional[int]) -> bool:
+    def is_ladder_label_gel(self, gel: Optional[int], among: Optional[list] = None) -> bool:
         """Side by side, whether gel g is the one the figure's ladder size labels come from: the leftmost gel with ladder ticks
-        that have sizes. (Ticks on the other gels only guide the alignment.)"""
+        that have sizes. (Ticks on the other gels only guide the alignment.) among: only these gels count (a gel on its own shows
+        its own sizes); None = every gel."""
         if not self.is_side_by_side or self.ladder is None:
             return True
         for s in self.stack_order:   # (None is a gel here, the one with the lanes)
+            if among is not None and s not in among:
+                continue
             if any(b.strip == s and not b.ignore and b.size is not None for b in self.ladder.bands):
                 return s == gel
         return True
@@ -1454,8 +1764,8 @@ class GelProject:
             piece = stack.piece(g)
             for c in l.centers:
                 out.append(piece.to_figure(c, 0)[0] if piece is not None and piece.source_left <= c <= piece.source_right else None)
-            if l.centers:
-                widths.append(l.width / (piece.scale if piece is not None else 1))   # in figure pixels
+            if l.centers and piece is not None:
+                widths.append(l.width / piece.scale)   # in figure pixels, of the gels that are shown
         return out, (sum(widths) / len(widths) if widths else self.lanes.width)
 
     @property
@@ -1514,6 +1824,9 @@ class GelProject:
             self.separator_width = (min(max(self.separator_width, self.SEPARATOR_WIDTHS[0]), self.SEPARATOR_WIDTHS[1])
                                     if math.isfinite(self.separator_width) else None)
         self.fill_value = _clamp(self.fill_value, 0.0, 1.0, 0.9)
+        self.title = clean_text(self.title)
+        for b in self.measure.boxes:
+            b.name = clean_text(b.name, " ")
         c = self.crop
         if c is not None and not all(_is_coordinate(v) for v in (c.x0, c.y0, c.x1, c.y1)):
             self.crop = None
@@ -1578,7 +1891,13 @@ class GelProject:
             d["separator_width"] = self.separator_width
         if not self.export_file_names:
             d["export_file_names"] = False
-        return d
+        if not self.measure.is_default:
+            d["measurements"] = self.measure.to_json()
+        if self.figure_name is not None:
+            d["figure_name"] = self.figure_name
+        if self.same_scan_as is not None:
+            d["same_scan_as"] = self.same_scan_as
+        return {**self.extra, **d}
 
     def dumps(self) -> str:
         return json.dumps(self.to_json(), indent=2, sort_keys=True, ensure_ascii=False)
@@ -1609,10 +1928,20 @@ class GelProject:
             own_ladder=_flag(d.get("own_ladder"), "own_ladder", False),
             main_shift=_num(d.get("main_shift"), "main_shift", 0.0),
             separator=_separator(d.get("separator")), separator_width=_separator_width(d.get("separator_width")),
-            export_file_names=_flag(d.get("export_file_names"), "export_file_names", True))
+            export_file_names=_flag(d.get("export_file_names"), "export_file_names", True),
+            measure=Measurements.from_json(d.get("measurements")), figure_name=clean_figure_name(d.get("figure_name")),
+            same_scan_as=_file_name(d.get("same_scan_as")), extra=_unknown_keys(d, GelProject.KEYS))
+        p.measure.boxes = [b for b in p.measure.boxes if b.strip is None or 1 <= b.strip <= len(p.strips)]   # a gel that isn't there
         p.sanitize()   # a damaged or hand-edited file loads with sane numbers instead of crashing a render later
         return p
 
     @staticmethod
     def loads(text: str) -> "GelProject":
         return GelProject.from_json(json.loads(text))
+
+
+#: every key a project can have at the top level of the file
+GelProject.KEYS = frozenset(("image", "image_sha256", "strict", "title", "crop", "fill_padding", "rotate_deg", "fill_mode", "fill_value",
+                             "view_enhance", "display", "lanes", "rows", "ladder", "annotations", "style", "turn", "flip", "strips",
+                             "arrangement", "main_position", "main_shift", "own_ladder", "separator", "separator_width",
+                             "export_file_names", "measurements", "figure_name", "same_scan_as"))
